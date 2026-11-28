@@ -19,7 +19,7 @@ PATH interop が絡む相性問題、W2 で発見）。**必ず `bash scripts/ws
 
 - WSL2 + Ubuntu（`wsl --install` 等で導入済みのこと）
 - WSL 内に rustup 済みの Rust ツールチェイン（`rustc`/`cargo` が通ること）
-- `noiria` リポジトリ単体でビルド可能。[`tsint`](https://crates.io/crates/tsint) (`0.1.0`) および [`vp9dec`](https://crates.io/crates/vp9dec) (`0.1.2`) は **crates.io から自動取得されるため、sibling リポジトリの clone は不要**。
+- `noiria` リポジトリ単体でビルド可能。[`tsint`](https://crates.io/crates/tsint) (`0.2.0`) および [`vp9dec`](https://crates.io/crates/vp9dec) (`0.2.0`) は **crates.io から自動取得されるため、sibling リポジトリの clone は不要**。
   ローカルで `tsint` / `vp9dec` を同時に編集・検証したい場合のみ、任意の位置に clone したうえで `.cargo/config.toml`（または `Cargo.toml`）に `[patch.crates-io]` を追加して上書きする:
 
   ```toml
