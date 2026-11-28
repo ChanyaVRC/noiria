@@ -34,7 +34,7 @@ export はクロスコンパイルしない。KEY_SLOT バイナリパッチ方�
 
 ## 1. Windows 側で dist ビルド（ローカルビルド時）
 
-`tsint` (`0.1.0`)・`vp9dec` (`0.1.2`) は crates.io から自動取得されるため、sibling リポジトリの clone は不要（ローカル同時編集したい場合のみ `.cargo/config.toml` や `Cargo.toml` の `[patch.crates-io]` を使用）。
+`tsint` (`0.2.0`)・`vp9dec` (`0.2.0`) は crates.io から自動取得されるため、sibling リポジトリの clone は不要（ローカル同時編集したい場合のみ `.cargo/config.toml` や `Cargo.toml` の `[patch.crates-io]` を使用）。
 
 ```powershell
 cargo build --profile dist --no-default-features --features engine-tsint,dist -p noiria-app
@@ -42,7 +42,7 @@ cargo build --profile dist --no-default-features --features engine-tsint,dist -p
 
 `target\dist\noiria.exe` が生成される（V8 抜き、`[profile.dist]`
 = release (`opt-level=3`) + `lto=thin` + `strip=symbols` + `panic=abort` の軽量ビルド。
-以前 `Cargo.toml` にあった `vp9dec` の `opt-level=2` 固定は撤廃済みで、`vp9dec 0.1.2` も `opt-level=3` + AVX2 SIMD で最適化される）。
+以前 `Cargo.toml` にあった `vp9dec` の `opt-level=2` 固定は撤廃済みで、`vp9dec 0.2.0` も `opt-level=3` + AVX2 SIMD で最適化される）。
 
 ## 2. WSL 側で dist ビルド（Linux バイナリ）
 

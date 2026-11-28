@@ -1417,7 +1417,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "noiria-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "noiria-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "noiria-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hound",
@@ -2724,9 +2724,9 @@ dependencies = [
 
 [[package]]
 name = "tsint"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aad98ec7b4683984d15477fd080688b5b75fe55216ff0b409eaa70764d90e420"
+checksum = "21d10f3365646757220b8dcd7a8e495860eb2ed6045a3e682f382fa7136ddf76"
 
 [[package]]
 name = "typenum"
@@ -2812,9 +2812,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vp9dec"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dff0f442f5e6132a5de00fb3886a9d2e0c294d1eac15e9d96e48236244fd6dc"
+checksum = "32d40653c28c684be5c7e2ac7178ce6125bcb0059ce541f86d52bddcf6c2e0bc"
 
 [[package]]
 name = "vsimd"

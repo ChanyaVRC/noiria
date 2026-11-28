@@ -1,7 +1,7 @@
 # Backlog
 
 未着手・保留の作業項目を優先度順に記録する。完了済みの経緯は `implementation-notes.md`、
-仕様の互換範囲は `kag-tag-compat.md` を参照。動画デコーダ (`vp9dec` `0.1.2`) 側の backlog は
+仕様の互換範囲は `kag-tag-compat.md` を参照。動画デコーダ (`vp9dec` `0.2.0`) 側の backlog は
 独立リポジトリ [ChanyaVRC/vp9dec](https://github.com/ChanyaVRC/vp9dec) を参照。
 
 各項目の根拠（ドキュメント節・コード位置）は 2026-07-17 のリポジトリ走査で確認済み。
@@ -125,6 +125,6 @@
 ## vp9dec 連携（参照）
 
 - 動画シーム（`codec/video.rs`）は VP9 統合済み: `open_video_file()` / `open_video_reader()` が
-  `DKIF`+`VP90` を検出して `Vp9Ivf`（独立クレート [`vp9dec`](https://crates.io/crates/vp9dec) `0.1.2`）を MF より優先。
+  `DKIF`+`VP90` を検出して `Vp9Ivf`（独立クレート [`vp9dec`](https://crates.io/crates/vp9dec) `0.2.0`）を MF より優先。
 - `vp9dec 0.1.2` で AVX2 イントラ予測（DC/V/H/TM）・ロスレス 4x4 WHT SIMD（`vp9dec#13`）が導入され、`noiria` 側も `opt-level=2` 固定を撤廃して `opt-level=3` ビルドへ移行済み（`vp9dec#14`）。
 - 残りの最適化（インター予測・ループフィルタ等の SIMD 拡充）と HD（1080p30）での seek・区間ループ・実再生品質の検証は継続課題。
