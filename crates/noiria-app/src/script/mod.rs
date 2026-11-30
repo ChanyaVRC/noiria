@@ -105,9 +105,7 @@ pub(crate) struct EngineCtx {
     pub(crate) config: GameConfig,
     pub(crate) start: Instant,
     /// 現在時刻の供給源（`crate::clock::Clock`）。windowed 実行は `Clock::Real`
-    /// （挙動不変）、ヘッドレスは `crate::main` が作る `Clock::Virtual` を共有する
-    /// （`docs/implementation-notes.md`「2026-07-13 dist フレーム差異の調査と
-    /// headless 決定論化」参照）。
+    /// （挙動不変）、ヘッドレスは `crate::main` が作る `Clock::Virtual` を共有する。
     pub(crate) clock: Clock,
     /// ヘッドレス専用のロックステップ同期カウンタ（`crate::bridge::InputSync` 参照）。
     /// windowed 実行は生成するだけで誰も観測しない（挙動不変）。

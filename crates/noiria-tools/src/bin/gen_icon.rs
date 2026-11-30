@@ -96,7 +96,7 @@ fn nearest_resize(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h: u32) ->
 /// AND マスク 1bpp bottom-up・4 バイト境界パディング）。`.ico`/`.res` の実体そのもの。
 /// AND マスクは全 0 にし、透過はアルファチャンネルだけで表現する（Vista+ の標準的なやり方）。
 /// `crates/noiria-app/src/icon.rs::build_dib_icon_image` に同一ロジックの複製がある
-/// （クレート境界をまたぐため意図的に複製。詳細は implementation-notes.md 参照）。
+/// （クレート境界をまたぐため意図的に複製）。
 fn build_dib_icon_image(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(40 + (w * h * 4) as usize);
     out.extend_from_slice(&40u32.to_le_bytes()); // biSize

@@ -1,9 +1,8 @@
-# 配布ビルド手順（W7）
+# 配布ビルド手順
 
 `games/<name>` フォルダから、数 MB 級の tsint 専用 exe + ゲーム固有鍵で暗号化された
 `game.pak` + ライセンス表記 (`THIRD-PARTY.txt`) + 起動説明 (`README.txt`) の配布物一式を
-Windows/Linux 両ターゲット向けに作る手順。`docs/implementation-notes.md`
-「2026-07-12 配布対応 W7」に設計判断の詳細がある。
+Windows/Linux 両ターゲット向けに作る手順。pak の仕様は [`architecture.md`](architecture.md) を参照。
 
 ## 全体の流れ
 
@@ -20,15 +19,14 @@ Windows/Linux 両ターゲット向けに作る手順。`docs/implementation-not
   3. noiria-export でゲームを export（両方のビルド済みバイナリへ KEY_SLOT パッチ + pack）
 ```
 
-export はクロスコンパイルしない。KEY_SLOT バイナリパッチ方式（`docs/implementation-notes.md`
-2026-07-12 W6/W7 参照）なので、**ビルド済みバイナリはゲームごとの再ビルドが不要**
+export はクロスコンパイルしない。KEY_SLOT バイナリパッチ方式なので、**ビルド済みバイナリはゲームごとの再ビルドが不要**
 — プリビルドの取得またはローカルのビルドを最初に 1 回行えば、以後は何本ゲームを export してもそのまま使い回せる
 （tsint のランタイム TS モジュールは全ゲーム共通の埋め込みなので、Rust 側の再ビルドは
 ゲーム固有ではない）。
 
 ### GitHub Releases（CI/CD 自動ビルド）
 
-`.github/workflows/release.yml` が `v*` タグ（`v0.1.0`+）のプッシュ時に Windows (`x86_64-pc-windows-msvc`, `.zip`) と Linux (`x86_64-unknown-linux-gnu`, `.tar.gz`) のプリビルドアーカイブ（`noiria` dist バイナリ・`noiria-pack`・`noiria-export`）と `SHA256SUMS.txt` を自動ビルドし、[GitHub Releases](https://github.com/ChanyaVRC/noiria/releases) へ公開する。
+`.github/workflows/release.yml` が `v*` タグのプッシュ時に Windows (`x86_64-pc-windows-msvc`, `.zip`) と Linux (`x86_64-unknown-linux-gnu`, `.tar.gz`) のプリビルドアーカイブ（`noiria` dist バイナリ・`noiria-pack`・`noiria-export`）と `SHA256SUMS.txt` を自動ビルドし、[GitHub Releases](https://github.com/ChanyaVRC/noiria/releases) へ公開する。
 
 アーカイブを展開したら、同梱の `noiria-export` に両 OS の `noiria` バイナリを渡すだけでゲームを配布形式にできる（ローカルに Rust 環境や WSL が無くても Windows/Linux 両対応の配布物を作れる）。
 
@@ -41,8 +39,7 @@ cargo build --profile dist --no-default-features --features engine-tsint,dist -p
 ```
 
 `target\dist\noiria.exe` が生成される（V8 抜き、`[profile.dist]`
-= release (`opt-level=3`) + `lto=thin` + `strip=symbols` + `panic=abort` の軽量ビルド。
-以前 `Cargo.toml` にあった `vp9dec` の `opt-level=2` 固定は撤廃済みで、`vp9dec 0.2.0` も `opt-level=3` + AVX2 SIMD で最適化される）。
+= release (`opt-level=3`) + `lto=thin` + `strip=symbols` + `panic=abort` の軽量ビルド。`vp9dec` も `opt-level=3` + AVX2 SIMD で最適化される）。
 
 ## 2. WSL 側で dist ビルド（Linux バイナリ）
 
@@ -84,8 +81,7 @@ cargo run -p noiria-tools --bin noiria-export -- --game games/sample --out targe
 
 1. `game.json` の必須項目（`title`/`id`）を確認。`.mp4` アセットが含まれる場合は
    「pak 内から再生できない」警告を表示する（Media Foundation は実ファイルパス前提の
-   API のため。`docs/implementation-notes.md` 2026-07-12 W6 参照。`.avi`/`.ivf`
-   (VP9/MJPEG) を推奨）。
+   API のため。`.avi`/`.ivf` (VP9/MJPEG) を推奨）。
 2. OS 乱数でゲーム固有の pak 鍵を 32 バイト生成する
    （Windows: `bcryptprimitives.dll` の `ProcessPrng`（`BOOL ProcessPrng(PBYTE, SIZE_T)`、Windows 8+）を
    raw-dylib で直宣言、それ以外: `/dev/urandom`。外部クレートには依存しない）。
@@ -157,7 +153,7 @@ CLI の `--exclude <glob>`** の和集合。glob は `*`（`/` を跨がない�
   出さず stderr/ログのみ。Linux は常に stderr + ログ。
 - ウィンドウはリサイズ・最大化でき（レターボックス）、**F11 / Alt+Enter** でフルスクリーン切替。
   起動時はモニタの DPI 倍率で作業領域に収まる最大まで拡大して開く。閉じる操作はスクリプトへ
-  `WindowClose` を送り、2 秒以内に終了しなければ強制終了する（`README.md` 参照）。
+  `WindowClose` を送り、2 秒以内に終了しなければ強制終了する（[`runtime-ui.md`](runtime-ui.md) 参照）。
 - ヘッドレス検証用に `--save-dir <dir>`（環境変数 `NOIRIA_SAVE_DIR`）でセーブ先を差し替えられる
   （配布物の自動検証で実プレイヤーのセーブを汚さない）。
 
@@ -176,9 +172,7 @@ CLI の `--exclude <glob>`** の和集合。glob は `*`（`/` を跨がない�
   CLI 報告、全ターゲット欠如、壊れた `KEY_SLOT` をスキップしないことに加え、再 export 時の整合（読み取り専用 pak・
   書き込み失敗の注入でも旧出力が無傷、旧名 exe が残らない、`--out` が `--game` 内でも前回の出力を pak に詰めない）を
   確認する。`tests/pack_walk.rs` は走査（リンク・重複キー・既定除外）の検査。
-- export 産物の実機 E2E（`--autotest`、KEY_SLOT パッチ済み/未パッチの鍵不一致確認）は
-  `docs/implementation-notes.md` 2026-07-12 W7 の検証結果を参照（このドキュメントは
-  手順書なので実行結果そのものは載せない）。
+- export 産物の実機 E2E は、export したバイナリを `--autotest` で実行して確認する（`KEY_SLOT` パッチ済みのバイナリは同じ鍵の pak だけを開き、未パッチのバイナリは別鍵の pak を開けない）。
 
 ## 実機の遅さを切り分ける（`NOIRIA_PROF`）
 
@@ -191,7 +185,7 @@ held=<その周期の合計ms> layers=<可視レイヤ数> anim=<動き中か> w
 開発用に `noiria <ゲーム> --bench-window 1920x1080 --bench-script <autotest 用 DSL>`（Windows のみ）で、不可視ウィンドウ・無音のまま
 実ウィンドウの経路へ入力を注入して同じログを取れます（`shot <名前>` はログの目印になります）。
 
-## 音声アセットの軽量化（W9）
+## 音声アセットの軽量化
 
 pak の大部分（`games/sample` では 9 割強）は無圧縮 WAV の BGM/SE/ボイスが占める。作者向けの
 指針:
@@ -199,7 +193,7 @@ pak の大部分（`games/sample` では 9 割強）は無圧縮 WAV の BGM/SE/
 - **`.ogg`（Vorbis）を直接持ち込むのが推奨**: `codec/ogg.rs` + `codec/vorbis/` の自作デコーダが
   既に対応しており、`.ogg` は元から圧縮済み（`pak::is_precompressed_ext` が stored 判定）なので
   pak はそのまま格納する。有損だが小さい。
-- **`.wav` はそのまま置いてよい**: pack/export 時に**自動で可逆圧縮**される（W9、下記）。
+- **`.wav` はそのまま置いてよい**: pack/export 時に**自動で可逆圧縮**される（下記）。
   シナリオ側は `.wav` のまま参照し続けてよく、挙動やタグの書き方は一切変わらない。
 - **`.flac` ファイルの直接持ち込みは引き続き非対応**（`audio.rs` は WAV/OGG のみ読める）。
   `.flac` 素材は事前に `.wav` か `.ogg` へ変換してから配置すること。
@@ -214,21 +208,19 @@ pak には `codec=2 (wav-flac)` として格納する。**エンジンが `read_
 公開仕様は一切変わらない（縮まない場合や 8/24bit 等の非対応フォーマットは従来通り
 DEFLATE/stored にフォールバックする）。
 
-`games/sample` 実測（WAV 5 ファイル）: 21.47MB → 12.29MB（**-42.7%**、LPC 拡張前は -42.2%）。
+`games/sample` 実測（WAV 5 ファイル）: 21.47MB → 12.29MB（**-42.7%**）。
 エンコーダは `noiria-tools/src/flac_enc.rs`（`noiria-pack`/`noiria-export` の pack 処理から
 呼ばれる）、デコーダは `noiria-core` 側の `codec/flac_subset.rs`（エンジン本体・`Pak::read`
 から呼ばれる）に意図的に別クレートで独立実装してある。`noiria-pack`/`noiria-export` とも
 既定で有効、`--no-flac` で無効化できる（`--no-webp` と同様、圧縮を試みず元の WAV バイト列の
-まま DEFLATE/stored ルートで格納する）。設計判断の詳細は `docs/implementation-notes.md`
-「2026-07-12 配布対応 W9」「2026-07-13 wav-flac LPC 拡張」参照。
+まま DEFLATE/stored ルートで格納する）。
 
 ## 既知の制約
 
 - export はクロスコンパイルしない。Linux 版を出力するには、事前に [GitHub Releases](https://github.com/ChanyaVRC/noiria/releases) の Linux プリビルドを用意するか、WSL（または実 Linux 環境）で `dist` バイナリをビルドしておく必要がある。
 - 動画は `.mp4`（Media Foundation 依存）が pak 内から再生できない。`.avi`/`.ivf`
-  (VP9/MJPEG、自作デコーダ) を推奨（`docs/implementation-notes.md` 2026-07-12 W6 参照）。
-  なお、`Pak::open_file` の file-backed オンデマンド読み込みとストリーミング音声 (B8) / ストリーミング動画により、
-  `game.pak` 全体やデコード済み音声を RAM に常駐させず再生できる。
+  (VP9/MJPEG、自作デコーダ) を推奨する。`Pak::open_file` の file-backed オンデマンド読み込みと
+  ストリーミング音声/動画により、`game.pak` 全体やデコード済み音声を RAM に常駐させず再生できる。
 - アイコン: ウィンドウ/タスクバー（Win32 `WM_SETICON` / X11 `_NET_WM_ICON`、ゲームの `icon.png`
   またはエンジン既定）は対応済み。Explorer 上の exe ファイルアイコンはエンジン既定（`build.rs` が
-  埋め込む）のままで、ゲーム毎の差し替え（PE `.rsrc` パッチ）は未実装（`docs/backlog.md` B1）。
+  埋め込む）のままで、ゲーム毎の差し替え（PE `.rsrc` パッチ）は未対応。

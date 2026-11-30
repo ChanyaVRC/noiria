@@ -26,8 +26,7 @@ pub(crate) const OP_INTERN_ATOM: u8 = 16;
 pub(crate) const OP_GET_KEYBOARD_MAPPING: u8 = 101;
 /// テスト用（他クライアントとして自分のウィンドウを見つける）に追加した
 /// opcode。計画の必須オペコード一覧には無いが、④の SendEvent クローズ
-/// テストと⑤のスクリーンショット取得に必要なので追加した
-/// （詳細は implementation-notes.md 参照）。
+/// テストと⑤のスクリーンショット取得に必要なので追加した。
 #[cfg(test)]
 pub(crate) const OP_QUERY_TREE: u8 = 15;
 

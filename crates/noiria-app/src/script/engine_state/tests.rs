@@ -631,7 +631,7 @@ fn layer_blit_image_creates_canvas_when_layer_has_no_pixmap_yet() {
 // W6 では JPEG エンコードした極小フレーム列を自前で AVI (MJPEG) コンテナへ詰めて実行時に
 // 動的生成していた（`image` クレートを dev-dependency として使用）。W7 でリポジトリに
 // 固定フィクスチャとして同梱する方式へ変更し、`noiria-app` の `image` dev-dependency を
-// 削除した（`docs/implementation-notes.md`「2026-07-11 W7」参照）。フィクスチャ自体は
+// 削除した。フィクスチャ自体は
 // 生成当時と全く同じロジック（16x16 JPEG フレーム + `write_mjpeg_avi`）で 1 度だけ作成
 // したバイト列（`tests/fixtures/clip_2frames.avi`: shade=40,220 の 2 フレーム。
 // `tests/fixtures/clip_5frames.avi`: shade=10,20,30,40,50 の 5 フレーム）。

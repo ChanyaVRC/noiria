@@ -143,8 +143,7 @@ pub(crate) struct InputEvent {
 /// `op_input_next_event` ネイティブ実装。どちらも呼び出しの最初の一手として ack する）。
 /// headless.rs は入力イベントを送った直後にこの値の変化を待ってから仮想クロックを
 /// 進めることで、「スクリプト側がいつ `Clock::now()` を読むか」という cross-thread
-/// レースを閉じる（`docs/implementation-notes.md`「2026-07-13 headless
-/// ロックステップ完全決定論化」参照）。windowed 経路は生成するだけで誰も観測しない
+/// レースを閉じる。windowed 経路は生成するだけで誰も観測しない
 /// ため挙動に影響しない。
 #[derive(Default)]
 struct InputSyncInner {
@@ -209,8 +208,7 @@ impl InputSync {
 /// 伝える、より一般的なバリア。**tsint** の `drive()` ループ（実時間ポーリングで
 /// 期限をチェックする busy-loop）と、**V8** の `run_script` ポーリングループ
 /// （`op_wait` の watch バリアと組み合わせて使う、`crate::bridge::PendingWaits`
-/// 参照）の両方が完了を報告する（`docs/implementation-notes.md`
-/// 「2026-07-13 tsint tick ドレインバリア」「2026-07-13 V8 完全決定論化」参照）。
+/// 参照）の両方が完了を報告する。
 /// windowed 経路は（`Clock::Real` なので `advance` 自体が no-op、`request` が
 /// 呼ばれても誰も待たないので無害）挙動に影響しない。
 ///
@@ -314,7 +312,7 @@ impl TickSync {
     /// （`Clock::advance` の直後に複数の `op_wait` が同時に起きる場合、最初の 1 個の
     /// 反応だけで「この tick は完了」と誤認しないため。`op_wait` が単一の
     /// `poll_event_loop` の Pending 検出だけでは正しく検出できないことは実測で確認
-    /// 済み。`docs/implementation-notes.md`「2026-07-13 V8 完全決定論化」参照）。
+    /// 済み）。
     pub(crate) fn request_for(&self, expected_reactors: i64) -> u64 {
         let mut state = self.0.v8.lock_unpoisoned();
         let generation = self.0.requested.fetch_add(1, Ordering::SeqCst) + 1;
@@ -444,7 +442,7 @@ impl TickSync {
 /// tsint はこのカウンタに一切触れない（`tsint_engine.rs` は自前のタイマーヒープ
 /// `PendingOps::timers` で `op_wait` を待つため）。よって tsint 実行時は常に 0 のまま
 /// —— 既存の tsint 用バリア（`TickSync` + `HeadlessParams::tick_barrier`）の挙動には
-/// 影響しない（`docs/implementation-notes.md`「2026-07-13 V8 完全決定論化」参照）。
+/// 影響しない。
 #[derive(Clone, Default)]
 pub(crate) struct PendingWaits(Arc<AtomicI64>);
 

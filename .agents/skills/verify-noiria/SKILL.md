@@ -38,8 +38,8 @@ description: Noiria の実装ウェーブを検収（受け入れ確認）する
 
 ## 5. ドキュメント
 
-- `docs/implementation-notes.md` に当該ウェーブの節（判断→理由→影響）が追記されているか。
-- 近似・制限は対応表（`docs/kag-tag-compat.md`）と notes の両方に書かれているか。
+- `docs/` の該当ドキュメントが現在形で更新されているか（TODO・実装報告・日付付き履歴を書いていないこと）。
+- 近似・制限は対応表（`docs/kag-tag-compat.md`）と `docs/architecture.md`「制約・非対応範囲」に書かれているか。
 - 対応表を触ったら `crates/noiria-app/tests/kag_tag_compat.rs` の機械照合が通ること。
 
 ## 差し戻し基準

@@ -52,7 +52,7 @@ function codePointCount(s: string): number {
 /**
  * `"0xRRGGBB"` 形式の 16 進数カラー文字列を RGBA（アルファ 255 固定）にパースする。
  * `Number("0x...")` の hex 文字列パースと `>>`/`&` ビット演算は tsint 側で対応済みと
- * 実装前に確認済み（`docs/implementation-notes.md` 参照）なので、手書き hex パーサへの
+ * 実装前に確認済みなので、手書き hex パーサへの
  * 切替は不要だった。パース不能（`v` が undefined、または `Number()` が NaN を返す）なら
  * `dflt` を返す。
  */
@@ -425,8 +425,8 @@ interface SaveData {
    * 表示内容（`pos.index` とセットで使う）。 */
   curSegs?: api.Segment[];
   curText?: string;
-  /** W7 で追加: [record]/[goback] の履歴リング（trail）を [save]/F5 の永続化に含める
-   * （`docs/implementation-notes.md`「2026-07-12」参照）。`makeSnapshot()`/`makeFullSnapshot()`
+  /** W7 で追加: [record]/[goback] の履歴リング（trail）を [save]/F5 の永続化に含める。
+   * `makeSnapshot()`/`makeFullSnapshot()`
    * 自体はこのフィールドを設定しない（trail エントリ自身が trail を持たないようにするため。
    * save() が実際にディスクへ書き出す直前にだけ付加する）。旧セーブ（このフィールドが無い）は
    * ロード時に空配列で補完する（後方互換）。上限は KagPlayer.TRAIL_LIMIT（30 件）のまま。 */
@@ -563,18 +563,16 @@ export class KagPlayer {
   /** [tempsave]/[tempload]: place が負数のときだけ使うメモリ上のみのスナップショットスロット
    * （place をキーにする）。place が 0 以上ならディスクの `"temp{place}"` スロット
    * （sys.saveWrite/saveRead、通常セーブ "save{N}" とは別プレフィックス）を使う（KAG3 の
-   * 「負の place はメモリ専用スロット」慣習に対応、W7。docs/implementation-notes.md
-   * 「2026-07-12」参照）。 */
+   * 「負の place はメモリ専用スロット」慣習に対応、W7）。 */
   tempSlots = new Map<number, SaveData>();
   /** [record]/[goback]/[gotostart]/[startanchor]: 巻き戻し履歴リング（KAG の sf.trail 相当の
-   * 概念だが、実装はメモリ上のみで sf には永続化しない。理由は implementation-notes 参照）。 */
+   * 概念だが、実装はメモリ上のみで sf には永続化しない）。 */
   private trail: SaveData[] = [];
   /** trail の保持件数の上限（実装上の上限、MAX_MSG_LAYERS と同じ位置づけ）。 */
   private static readonly TRAIL_LIMIT = 30;
   /** [startanchor]/[gotostart]（W7 で KAG3 準拠に修正）: `[startanchor]`（既定 enabled=true）
    * 実行時点の完全スナップショットを保持する専用アンカースロット。`[gotostart]` はここへ
-   * 復帰する（`trail` とは独立、消費しない）。`enabled=false` はアンカーを破棄する。
-   * `docs/implementation-notes.md`「2026-07-12」参照。 */
+   * 復帰する（`trail` とは独立、消費しない）。`enabled=false` はアンカーを破棄する。 */
   private anchor: SaveData | null = null;
   /** [disablestore enabled=]: save/load/tempsave/tempload/store/copybookmark/erasebookmark/
    * goback/gotostart を一時的に禁止する。 */
@@ -582,7 +580,7 @@ export class KagPlayer {
   /** [locksnapshot]/[unlocksnapshot]: onLabel() の自動スナップショット更新を禁止する。 */
   private snapshotLocked = false;
   /** [jump]/[call] の store=false 属性: 次に onLabel() を通過する 1 回だけ自動スナップショット
-   * 更新をスキップする（優先順位は implementation-notes 参照）。 */
+   * 更新をスキップする。 */
   private suppressNextAutoSnapshot = false;
 
   /** カレントメッセージレイヤ。既定状態（laycount 未使用）では常に msgLayers[0]
@@ -648,10 +646,10 @@ export class KagPlayer {
    * [hidemessage] タグから直接書き換えるため公開。 */
   msgVisible = true;
   /** [button]/[checkbox]/[edit] の管理（W4）。import は player.ts → buttons.ts の
-   * 一方向のみ（docs/implementation-notes.md 参照）。active は [s] 停止中のみ true。 */
+   * 一方向のみ。active は [s] 停止中のみ true。 */
   buttons = new ButtonManager();
   /// [animstart]/[animstop]/[wa] の管理（W5）。buttons と同じ「player.ts → anim.ts の
-  /// 一方向 import」の自己完結モジュール（`docs/implementation-notes.md`「2026-07-11 W5」参照）。
+  /// 一方向 import」の自己完結モジュール。
   anim = new AnimManager();
   /** [locklink]/[unlocklink]: リンク・ボタン・クリック送りの一括ロック。 */
   linksLocked = false;
@@ -667,7 +665,7 @@ export class KagPlayer {
     wheel: { storage: string | null; target: string | null } | null;
   } = { click: null, wheel: null };
   /** [timeout]/[ctimeout]: クリック待ち（waitAdvance/waitForJump）中のみ発火するジャンプ予約
-   * （KAG3 準拠、W7 で修正。`docs/implementation-notes.md`「2026-07-12」参照）。 */
+   * （KAG3 準拠、W7 で修正）。 */
   private timeoutJump: { storage: string | null; target: string | null } | null = null;
   private timeoutGen = 0;
   /** 満了したが（クリック待ち外だったため）まだ発火していないタイマー。次に
@@ -688,7 +686,7 @@ export class KagPlayer {
   private triggerWaiters = new Map<string, (() => void)[]>();
   /** [glyph line= fix= left= top=]: クリック待ち記号のカスタム画像。line 未指定
    * (path=null) の既定状態では何も表示しない（元々このエンジンに専用の待ち記号表示が
-   * 無かったため、既定の挙動＝無表示を維持する。docs/implementation-notes.md 参照）。
+   * 無かったため、既定の挙動＝無表示を維持する）。
    * fix=false（既定、W7 で実装、KAG3 準拠）はクリック待ち開始時のペン位置（最終グリフの
    * 右隣）へ追従する。fix=true は従来通り固定位置（left=/top= 省略時はメッセージウィンドウ
    * 右下）。 */
@@ -1555,8 +1553,7 @@ export class KagPlayer {
     this.currentLabel = { file: this.pc.file, label: name, display };
     // W6: locksnapshot（永続、最優先）→ store=false による 1 回限りの抑制、の順で
     // 自動スナップショット更新を止める。disablestore はこの自動更新自体には関与せず、
-    // save()/load() 等の「実行そのもの」を別レイヤでガードする（両者は独立に併用できる。
-    // docs/implementation-notes.md「2026-07-11 W6」参照）。
+    // save()/load() 等の「実行そのもの」を別レイヤでガードする（両者は独立に併用できる）。
     if (this.snapshotLocked) {
       /* 既存の snapshot を維持する */
     } else if (this.suppressNextAutoSnapshot) {
@@ -1617,7 +1614,7 @@ export class KagPlayer {
   }
 
   /** [graph storage=...]: 解決済みパスを 1 グリフ扱いのインライン画像として現在の
-   * カレントレイヤへ挿入する（設計判断、W3。docs/implementation-notes.md 参照）。 */
+   * カレントレイヤへ挿入する（設計判断、W3）。 */
   printImage(path: string): void {
     const cur = this.cur;
     const cps = this.nowait || this.mode.skip ? 0 : this.cps;
@@ -2069,8 +2066,7 @@ export class KagPlayer {
 
   /** [glyph line= fix= left= top=]: クリック待ち記号を設定する。path=null で無表示に戻す。
    * fix=false（既定、W7 で実装）はクリック待ち開始時のペン位置へ追従する。fix=true は
-   * 従来通り固定位置（left=/top= 省略時はメッセージウィンドウ右下）として扱う
-   * （docs/implementation-notes.md 参照）。 */
+   * 従来通り固定位置（left=/top= 省略時はメッセージウィンドウ右下）として扱う。 */
   setGlyph(path: string | null, left: number | null, top: number | null, fix: boolean): void {
     this.glyphCfg = { path, left, top, fix };
     if (this.glyphLayer !== null) {
@@ -2203,8 +2199,7 @@ export class KagPlayer {
   }
 
   /** [timeout time= storage= target=]: ms 経過後、**クリック待ち（waitAdvance/waitForJump）中
-   * でなければジャンプしない** KAG3 準拠のタイマー（W7 で修正、`docs/implementation-notes.md`
-   * 「2026-07-12」参照）。満了時にクリック待ち中でなければ「満了済み」を記録するだけにし、
+   * でなければジャンプしない** KAG3 準拠のタイマー（W7 で修正）。満了時にクリック待ち中でなければ「満了済み」を記録するだけにし、
    * 次に waitAdvance()/waitForJump() へ入った時点で即発火する。[timeout] は 1 回発火型の
    * ため、発火したら自動的に解除する（[ctimeout] を待たない）。クリックで待ちが解決された
    * 場合はタイマーを解除しない（次の待ちで再び満了していれば発火する）。 */
@@ -2243,8 +2238,7 @@ export class KagPlayer {
 
   /** [ask]（sourceforge 拡張）: 自作の「はい/いいえ」ダイアログ。var が非 null なら
    * 結果 (true/false) を式として書き込む（例: "f.answer"）。ボタン以外の左クリック・Esc は
-   * 「いいえ」で閉じる（行の位置を知らない自動入力でもハングしないよう [input] と同じ方針、
-   * docs/implementation-notes.md 参照）。 */
+   * 「いいえ」で閉じる（行の位置を知らない自動入力でもハングしないよう [input] と同じ方針）。 */
   async askYesNo(text: string, varExpr: string | null): Promise<boolean> {
     if (this.uiLock) return false;
     this.lockUi();
@@ -2264,8 +2258,7 @@ export class KagPlayer {
 
   /** [input title= prompt= initial= name=]: 自作テキスト入力モーダル。name は
    * 結果を書き込む変数式（省略時は入力を破棄するだけ）。クリックでも「確定」扱いに
-   * している（ヘッドレス環境では文字キーが届かない検証区間があるため。
-   * docs/implementation-notes.md 参照）。 */
+   * している（ヘッドレス環境では文字キーが届かない検証区間があるため）。 */
   async openInputDialog(title: string, prompt: string, initial: string, varExpr: string | null): Promise<void> {
     if (this.uiLock) return;
     this.lockUi();
@@ -2698,7 +2691,7 @@ export class KagPlayer {
    * 使う）はラベル境界の記録のみで、ロード時はシナリオをラベルから再生することで表示内容を
    * 再現する（既存の後方互換動作）。tempsave/record はラベル境界とは限らない任意の位置で
    * 呼ばれるため、pos.index による厳密な再開と curSegs/curText による表示内容の直接復元が
-   * 必要（`docs/implementation-notes.md`「2026-07-11 W6」参照）。 */
+   * 必要。 */
   makeFullSnapshot(): SaveData {
     const base = this.makeSnapshot();
     return {
@@ -2733,7 +2726,7 @@ export class KagPlayer {
     }
     // trail は makeSnapshot()/makeFullSnapshot() 自体には含めない（trail エントリが自身の
     // trail を持たないようにするため）。実際にディスクへ書き出す直前にだけ付加する
-    // （W7、docs/implementation-notes.md「2026-07-12」参照）。
+    // （W7）。
     const data: SaveData = {
       ...this.snapshot,
       trail: this.trail,
@@ -2824,11 +2817,11 @@ export class KagPlayer {
 
   /** [tempload]/[goback]/[gotostart]（W6）が使う、ディスク I/O を伴わないスナップショット
    * 適用の実体。[load] もこれへ委譲する（`pos.index` の有無で「厳密な再開」と「ラベルからの
-   * 再生」を切り替える。docs/implementation-notes.md「2026-07-11 W6」参照）。
+   * 再生」を切り替える）。
    * `restoreTrail`: true なら `data.trail`（無ければ空配列、旧セーブとの後方互換）で
    * `this.trail` を丸ごと差し替える（[load] 専用）。false（goback/gotostart/tempload）では
    * `this.trail` に触れない（goback は呼び出し前に自分で pop 済みのため、ここで空配列へ
-   * 巻き戻すと trail が消えてしまう。W7、docs/implementation-notes.md「2026-07-12」参照）。 */
+   * 巻き戻すと trail が消えてしまう。W7）。 */
   async applySnapshot(data: SaveData, restoreTrail: boolean): Promise<void> {
     data = migrateSaveV1toV2(data);
     this.mode.skip = false;
@@ -2976,7 +2969,7 @@ export class KagPlayer {
   }
 
   /** [tempsave place=]: place>=0 はディスクの `"temp{place}"` スロットへ、負数はメモリのみの
-   * tempSlots へ保存する（W7、KAG3 準拠。docs/implementation-notes.md「2026-07-12」参照）。 */
+   * tempSlots へ保存する（W7、KAG3 準拠）。 */
   tempSave(place: number): void {
     const data = this.makeFullSnapshot();
     if (place >= 0) {
@@ -3039,7 +3032,7 @@ export class KagPlayer {
   }
 
   /** [gotostart]: [startanchor] で記録したアンカーへ戻る（消費しない）。KAG3 準拠（W7 で
-   * 修正、旧実装は trail[0] を使っていた。`docs/implementation-notes.md`「2026-07-12」参照）。
+   * 修正、旧実装は trail[0] を使っていた）。
    * アンカーが未設定なら false。 */
   async goToStart(): Promise<boolean> {
     if (!this.anchor) return false;
@@ -3048,7 +3041,7 @@ export class KagPlayer {
   }
 
   /** [clearsysvar]: sf を全消去した直後に呼ぶ。readLabels の再初期化と設定値の既定復帰、
-   * trail のクリアを行う（設計判断、W6。docs/implementation-notes.md 参照）。 */
+   * trail のクリアを行う（設計判断、W6）。 */
   resetSysDefaults(): void {
     vars.sf.readLabels = {};
     this.settings = { ...DEFAULT_SETTINGS };

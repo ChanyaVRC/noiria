@@ -26,8 +26,7 @@ const TICK: Duration = Duration::from_millis(16);
 
 /// ロックステップ同期の ack 待ちに許す実時間の上限。デッドロック安全性のための
 /// 保険（正常時は数ミリ秒〜十数ミリ秒で ack が届く想定）。超過してもハング
-/// させず、警告ログを出して進行する（`docs/implementation-notes.md`
-/// 「2026-07-13 headless ロックステップ完全決定論化」参照）。
+/// させず、警告ログを出して進行する。
 const ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) struct HeadlessParams {

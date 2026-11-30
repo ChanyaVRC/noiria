@@ -31,8 +31,7 @@ pub(crate) fn op_now(state: &mut OpState) -> f64 {
 /// 起こすまでは一切実時間で起きないため、`sys.wait` の完了 tick が run ごとに
 /// ブレない（KAG プレイヤは waitAdvance のデバウンス等で `sys.wait(40)` 等を多用して
 /// おり、旧実装（実時間 1ms ポーリング）はこれが実時間依存でレースして
-/// `--autotest` のフレーム差異として可視化されていた。
-/// `docs/implementation-notes.md`「2026-07-13 V8 完全決定論化」参照）。
+/// `--autotest` のフレーム差異として可視化されていた）。
 ///
 /// 待機に入る間だけ `EngineState::pending_waits` を ++/-- する
 /// （headless.rs が「V8 が仮想時間待ちで in-flight かどうか」を読むためのカウンタ。

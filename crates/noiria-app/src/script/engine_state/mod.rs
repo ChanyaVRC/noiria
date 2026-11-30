@@ -774,8 +774,8 @@ impl EngineState {
     }
 
     fn ensure_inline_images(&mut self, segments: &[TextSegment]) {
-        // [graph]（インライン画像, W3）: text.rs は assets への依存を増やさない設計にしたため
-        // （`docs/implementation-notes.md` 2026-07-11 W3 参照）、実ファイル I/O はここで行い、
+        // [graph]（インライン画像, W3）: text.rs は assets への依存を増やさない設計にしたため、
+        // 実ファイル I/O はここで行い、
         // ロード済みの Pixmap を TextEngine の画像キャッシュへ渡す。
         for seg in segments {
             if let Some(path) = &seg.inline_image {

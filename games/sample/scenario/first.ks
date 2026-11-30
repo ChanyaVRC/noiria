@@ -110,7 +110,7 @@ Esc キーでいつでも音量や文字送りの速さを変えられます。[
 [name]
 ; ---- W4 デモ: UI・ボタン・クリック制御 ----
 ; choreography のクリック 8 点は x=160-640 / y=540-623 の帯のみなので、画面右上
-; (x=1000 付近) に置けば干渉しない（docs/implementation-notes.md 参照）。
+; (x=1000 付近) に置けば干渉しない。
 [button graphic=btn_menu.png x=1000 y=40 exp="f.demoButtonClicked = true"]
 [checkbox name="f.demoCheck" x=1000 y=100]
 [edit name="f.demoText" length=16 x=1000 y=150]
@@ -171,15 +171,13 @@ W5 の機能デモです。scroll トランジションを試します。[l]
 [name]
 ; ---- W6 デモ: ストア系・スクリプト系・履歴系・動画拡張 ----
 ; goback/tempload/gotostart は状態を巻き戻すたびに pc がこのブロック内へ戻るため、
-; sf（load/tempload/goback/gotostart で復元されない）へ立てたフラグで多重実行を防ぐ
-; （docs/implementation-notes.md「2026-07-11 W6」参照）。
+; sf（load/tempload/goback/gotostart で復元されない）へ立てたフラグで多重実行を防ぐ。
 ; sf は永続化されるため、デモ入口でガードを毎回リセットして周回ごとにデモが動くようにする
 ; （巻き戻し系はいずれもこの行より後ろへしか戻らないので、リセットが再実行されることはない）。
 ; ただし w6SaveLoadDone だけはリセットしない: [load place=7] はラベル境界（*w6_demo）からの
 ; 再生であり、この行より「前」（*w6_demo 自体）へ戻ってしまうため、他の 3 つと同じ前提が
 ; 成り立たない。ここをリセットすると [load] のたびに w6SaveLoadDone が false に戻り、
-; [load]→*w6_demo 再突入→リセット→[load]…の無限ループになる（2026-07-12、E2E で発見・修正。
-; docs/implementation-notes.md「2026-07-12」参照）。
+; [load]→*w6_demo 再突入→リセット→[load]…の無限ループになる。
 [eval exp="sf.w6TemploadDone = false; sf.w6GobackDone = false; sf.w6GotostartDone = false"]
 ここからは W6 のデモです。まずは一時セーブ（tempsave/tempload）を試します。[l]
 [image layer=0 storage=alice_smile.png left=390 top=60]
@@ -188,7 +186,7 @@ W5 の機能デモです。scroll トランジションを試します。[l]
 [tempsave place=1]
 ; tempload は pc をここ（[tempsave] の直後）まで巻き戻すため、ガード（sf、tempload では
 ; 復元されない）を掛けずに繰り返すと無限ループになる。[if] の内側だけをガードすることで、
-; 復元後の再入場時に判定が偽になって安全に一度で終わる（docs/implementation-notes.md 参照）。
+; 復元後の再入場時に判定が偽になって安全に一度で終わる。
 [if exp="!sf.w6TemploadDone"]
 [eval exp="sf.w6TemploadDone = true"]
 [image layer=0 storage=alice_normal.png left=650 top=200]

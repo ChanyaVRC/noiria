@@ -1,7 +1,6 @@
 // noiria:kag/buttons — KAG3 の [button]/[checkbox]/[edit] 自作 UI 部品（W4）。
 // tags.ts の肥大化を避けるための独立モジュール。import は player.ts → buttons.ts の
-// 一方向のみ（buttons.ts は player.ts を import しない。docs/implementation-notes.md
-// 「2026-07-11 W4」参照。W1 で発覚した player.ts⇄tags.ts の循環 import 事故と同じ罠を
+// 一方向のみ（buttons.ts は player.ts を import しない。player.ts⇄tags.ts の循環 import と同じ罠を
 // 避けるため）。KagPlayer 型には依存せず、`api`/`vars` だけを使う自己完結モジュール。
 
 import * as api from "noiria:api";
@@ -108,7 +107,7 @@ export class ButtonManager {
    * 横に 3 等分された 1 枚絵（解決済みパス）。画像の実寸は一度読み込んで確認し
    * （`api.layer.loadImage` の戻り値）、1 状態ぶんのサイズへキャンバスを縮めてから
    * 通常状態のスライスを blit する（新規の「画像サイズ取得」op を増やさず、既存の
-   * loadImage の戻り値を流用する設計判断。docs/implementation-notes.md 参照）。 */
+   * loadImage の戻り値を流用する設計判断）。 */
   addButton(
     x: number,
     y: number,
@@ -191,7 +190,7 @@ export class ButtonManager {
 
   /** [edit name= length= x= y=]。メッセージレイヤ内の入力欄相当を、独立した
    * 小さな text レイヤとして表示する（[commit]/Enter で確定するまで自作の
-   * オーバーレイとして浮かせる簡易実装。docs/implementation-notes.md 参照）。
+   * オーバーレイとして浮かせる簡易実装）。
    * 既に編集中のフィールドがあれば先に確定してから、このフィールドへ移る。 */
   addEdit(x: number, y: number, varExpr: string, maxLen = 30, w = 260, h = 36): EditWidget {
     if (this.editing) this.commitEdit();

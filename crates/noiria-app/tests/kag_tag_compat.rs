@@ -1,11 +1,10 @@
-//! W7: 全数監査（最終）— `docs/kag-tag-compat.md` の対応表と `runtime/kag/tags.ts` の実装を
+//! 全数監査 — `docs/kag-tag-compat.md` の対応表と `runtime/kag/tags.ts` の実装を
 //! 機械照合する回帰テスト。表とコードが乖離したら `cargo test`（CI）で落ちることが目的。
 //!
 //! 正規表現や外部クレートには依存せず、素朴な文字列走査でテキストを解析する（プロジェクトの
-//! 「外部依存は最小限」という自作方針に合わせる。W6 までの `docs/implementation-notes.md` にも
-//! 前例が無い新規の判断のため、抽出方法の限界をここに明記する）。
+//! 「外部依存は最小限」という自作方針に合わせる。抽出方法の限界はここに明記する）。
 //!
-//! ## 抽出方法の限界（`docs/implementation-notes.md`「2026-07-11 W7」参照）
+//! ## 抽出方法の限界
 //!
 //! - `runtime/kag/tags.ts` のハンドラ抽出は「行頭からちょうど半角スペース4個ぶんインデントされた
 //!   識別子 + `:` + (`async` 修飾可) + `(`」という単一の記法パターンのみを認識する
@@ -16,8 +15,7 @@
 //! - `iscript` は上記パターンでは検出できない既知の例外: `runtime/kag/parser.ts` が
 //!   `[iscript]`〜`[endscript]` を専用の `Command::iscript` として切り出し、
 //!   `runtime/kag/player.ts` の `execCommand` が `case "iscript":` で直接処理する
-//!   （`tags.ts` の `makeTags` ハンドラテーブルを経由しない、`docs/implementation-notes.md`
-//!   「2026-07-11 W6: iscript の tsint 対応可否」参照）。そのため `iscript` だけは
+//!   （`tags.ts` の `makeTags` ハンドラテーブルを経由しない）。そのため `iscript` だけは
 //!   「`player.ts` に `case \"iscript\":` があること」を別途確認する専用チェックにしている。
 //! - STUB_REASONS（➖ 対象外 10 種）は `const STUB_REASONS: Record<string, string> = { ... };`
 //!   ブロック内の同じ 4 スペースインデントのキーを、値が文字列リテラル（`"` 始まり）であることで
@@ -36,7 +34,7 @@ fn read(rel: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} を読み込めません: {e}", path.display()))
 }
 
-/// `docs/kag-tag-compat.md` の「## 対応表」〜「## ウェーブ割当」間にある
+/// `docs/kag-tag-compat.md` の「## 対応表」〜「## KAG3 との意味論差異一覧」間にある
 /// `| \`tag\` | status | ... |` 形式の行だけを (tag, status) として返す。
 fn parse_compat_table(md: &str) -> Vec<(String, String)> {
     let mut rows = Vec::new();
@@ -46,7 +44,7 @@ fn parse_compat_table(md: &str) -> Vec<(String, String)> {
             in_section = true;
             continue;
         }
-        if line.starts_with("## ウェーブ割当") {
+        if line.starts_with("## KAG3 との意味論差異一覧") {
             break;
         }
         if !in_section {

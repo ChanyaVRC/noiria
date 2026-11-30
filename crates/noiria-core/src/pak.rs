@@ -36,7 +36,7 @@
 //! 生 DEFLATE (`codec::deflate::deflate_compress`) で圧縮してから ChaCha20 で暗号化する
 //! （ファイル名一覧を秘匿するため）。**zlib ラッパではなく raw DEFLATE を使う**理由:
 //! エントリ・インデックスとも既に CRC32 で整合性を見ているため、zlib の adler32 ヘッダは
-//! 冗長なオーバーヘッドでしかない（`docs/implementation-notes.md` 2026-07-12 W6 参照）。
+//! 冗長なオーバーヘッドでしかない。
 //!
 //! インデックスのバイナリ形式（`u32` エントリ数 + 各エントリ）:
 //! `path_len: u16` + `path` (UTF-8, `/` 区切り, 相対パス) + `offset: u64` + `stored_len: u64` +
@@ -873,9 +873,8 @@ fn key_slot_key() -> Option<[u8; 32]> {
     }
 }
 
-/// 未パッチ実行ファイル（開発ビルド）が使う既定鍵。秘密ではない（`docs/implementation-notes.md`
-/// 2026-07-12 W6 に平文の hex 値を記載済み）。「配布用に鍵を差し替える」W7 のバイナリパッチが
-/// 適用されるまでのプレースホルダ。
+/// 未パッチ実行ファイル（開発ビルド）が使う既定鍵。秘密ではない（ソースに平文で書かれている）。
+/// `noiria-export` の `KEY_SLOT` バイナリパッチが適用されるまでのプレースホルダ。
 const DEV_KEY: [u8; 32] = *b"Noiria-W6-DevKey-2026-07-12!!!!!";
 
 /// 64 桁の 16 進文字列（32 バイト）を鍵に変換する。`NOIRIA_PAK_KEY` と `noiria-pack --key` 用。

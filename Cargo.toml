@@ -33,8 +33,7 @@ opt-level = 2
 
 # 配布ビルド専用プロファイル（W7）。`cargo build --profile dist --no-default-features
 # --features engine-tsint,dist -p noiria-app` で使う。release ベースに軽量化を追加。
-# panic="abort" は事前に catch_unwind 非使用を確認済み（docs/implementation-notes.md
-# 2026-07-12 配布対応 W7 参照）。
+# panic="abort" は事前に catch_unwind 非使用を確認済み。
 [profile.dist]
 inherits = "release"
 lto = "thin"

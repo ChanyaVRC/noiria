@@ -21,7 +21,7 @@
 //! ## ステレオの扱い（L/R 独立を採用、mid-side は不採用）
 //! L/R 完全独立で符号化する（mid-side 等のチャンネル間デコリレーションは行わない）。
 //! **選定理由**: 当初 mid-side（`mid=(L+R)>>1`, `side=L-R`）も試作したが、`games/sample`
-//! の実アセット（手続き生成シンセの BGM、`docs/implementation-notes.md` によれば
+//! の実アセット（手続き生成シンセの BGM。
 //! チャンネルごとに異なる LFO 等で意図的にステレオ幅を持たせている）で実測したところ
 //! **圧縮率が全く改善しなかった**（独立 L/R のみ: WAV 部 -42.2%、mid-side 込みで
 //! 良い方を自動選択: 同じく -42.2%、全ファイルで独立モードが選ばれ side チャンネルの
@@ -29,8 +29,7 @@
 //! 可変性（side が 17bit になる）が増える一方、実データでの効果がゼロだったため、
 //! CLAUDE.md の「簡潔さを優先・実利のない複雑化をしない」方針に従い独立実装のまま
 //! 据え置いた。fixed predictor + Rice はチャンネル内の時間相関だけで実用上妥当な圧縮率
-//! （games/sample 実測 42.2% 削減、計画が見込んだ 40〜60% の範囲内）が得られている
-//! （`docs/implementation-notes.md` 2026-07-12 配布対応 W9 参照）。
+//! （games/sample 実測 42.2% 削減、計画が見込んだ 40〜60% の範囲内）が得られている。
 //!
 //! ## LPC 予測（W9 LPC 拡張）
 //! fixed predictor（次数 0-4）に加え、Levinson-Durbin 法で導出した次数 1-8 の LPC 係数を
@@ -38,8 +37,7 @@
 //! 全探索で選ぶ。LPC 係数は f64 で計算した後「精度 15bit + シフト量」方式で整数へ量子化し、
 //! ビットストリームには量子化後の整数だけを格納する。デコーダは量子化済み係数を読んで
 //! 整数演算（積和 + 右シフト）だけで予測するため、浮動小数点の丸めは round-trip の結果に
-//! 一切影響しない。詳細な設計判断は `docs/implementation-notes.md` 2026-07-13
-//! wav-flac LPC 拡張を参照。
+//! 一切影響しない。
 
 const MAGIC: &[u8; 4] = b"NFC1";
 const BLOCK_SIZE: usize = 4096;
@@ -51,8 +49,7 @@ const SUBFRAME_LPC: u64 = 3;
 
 /// LPC 係数の量子化精度（bit 幅）。固定値 15bit を採用（4bit フィールドで表現できる最大値
 /// で、量子化誤差をほぼ無視できるレベルに抑える）。次数ごとに精度を探索する案もあったが、
-/// 精度を固定して探索次元を増やさない方が単純で、実測でも精度を下げる恩恵は小さかった
-/// （`docs/implementation-notes.md` 2026-07-13 wav-flac LPC 拡張 参照）。
+/// 精度を固定して探索次元を増やさない方が単純で、実測でも精度を下げる恩恵は小さかった。
 const LPC_PRECISION: u32 = 15;
 /// LPC 予測次数の上限（1〜8）。
 const MAX_LPC_ORDER: usize = 8;
@@ -184,7 +181,7 @@ enum Candidate {
 
 /// ブロックの内容から、実測ビット数が最小になるサブフレーム候補を選ぶ。
 /// CONSTANT の高速パス以外は「候補を全部実際にコスト計算して比較する」総当たりで、
-/// fixed 0-4 と LPC 1-8 の全次数を含む（`docs/implementation-notes.md` 2026-07-13 参照）。
+/// fixed 0-4 と LPC 1-8 の全次数を含む。
 /// テストから直接呼べるように `encode_block` から分離してある。
 fn best_candidate(block: &[i16]) -> Candidate {
     let max_fixed_order = 4.min(block.len() - 1);
@@ -440,8 +437,7 @@ fn fixed_order_cost(block: &[i16], order: usize) -> Option<(u64, u32)> {
     }
 
     // k の推定: 平均 quotient がおよそ 1 未満になる最小の k（`n << k >= sum_z`）。
-    // 全探索よりずっと安く、実用上十分近い k が得られる（`docs/implementation-notes.md`
-    // 2026-07-12 配布対応 W9 参照: パーティション無しの単一 k という簡素な設計の一部）。
+    // 全探索よりずっと安く、実用上十分近い k が得られる（パーティション無しの単一 k という簡素な設計の一部）。
     let mut k = 0u32;
     while k < 30 && ((n as u64) << k) < sum_z {
         k += 1;

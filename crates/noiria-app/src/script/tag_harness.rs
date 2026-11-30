@@ -2,8 +2,7 @@
 //!
 //! 小さな .ks シナリオ断片を実際の `KagPlayer`（V8/tsint 両エンジン、`crate::script::spawn`/
 //! `crate::script::tsint_engine::spawn` という本番と同じエントリポイント）で実行し、
-//! `EngineState::op_log`（`docs/implementation-notes.md`「2026-07-11 タグ振る舞いテスト
-//! スイート」参照）に記録された ops 呼び出し列を回収して返す。
+//! `EngineState::op_log` に記録された ops 呼び出し列を回収して返す。
 //!
 //! ## 決定論化の方式
 //!

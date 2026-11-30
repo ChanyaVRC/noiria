@@ -1,8 +1,7 @@
 //! KAG タグ振る舞いテスト（タグ→ops 変換の回帰スイート）。
-//! ハーネス本体は `tag_harness.rs`。フラグメント設計・カバレッジ照合の方針は
-//! `docs/implementation-notes.md`「2026-07-11 タグ振る舞いテストスイート」参照。
+//! ハーネス本体は `tag_harness.rs`。
 //!
-//! 各テスト関数はカテゴリ単位（`docs/kag-tag-compat.md` のウェーブ区分に対応）でまとめ、
+//! 各テスト関数はカテゴリ単位でまとめ、
 //! カテゴリに属する✅タグそれぞれについて最低 1 つの観測可能な効果を検証する。観測手段は
 //! 3 通り: (a) `EngineState::op_log`（レイヤ/テキスト/オーディオ/動画/トランジション ops の
 //! 呼び出し列）、(b) `api.sys.log(...)` の実行証跡（`EngineState::sys_log` 経由で op_log にも
@@ -75,8 +74,7 @@ fn v8_and_tsint_emit_identical_ops_for_link_click_fragment() {
 // =====================================================================
 
 /// リンククリックで click.wav の play がちょうど 1 回だけ発行されることを確認する
-/// （ユーザー報告の二重再生バグの回帰テスト、`docs/implementation-notes.md`
-/// 「2026-07-11 選択肢クリック音の二重再生修正」参照）。
+/// （ユーザー報告の二重再生バグの回帰テスト）。
 #[test]
 fn regression_link_click_plays_click_wav_exactly_once() {
     let frag = "[link target=*after]はい[endlink][s]\n*after\nおわり[l]";
@@ -965,7 +963,7 @@ fn b12_tempload_cancels_active_path_and_pending_waypoints_in_both_engines() {
 /// 巻き戻し系タグ（tempload/goback/gotostart/load）は「復元元を記録した直後」まで pc を
 /// 巻き戻すため、ガード無しで並べると無限ループになる（`games/sample/first.ks` の W6 デモと
 /// 同じ問題）。復元で巻き戻されない `sf` のフラグでガードする（`f` は復元対象なのでガードに
-/// 使えない。`docs/implementation-notes.md`「2026-07-11 W6」参照）。
+/// 使えない）。
 #[test]
 fn w6_store_script_history_video_tags() {
     let frag = r#"
@@ -1404,7 +1402,7 @@ fn all_ok_tags_from_compat_table_appear_in_fragment_corpus() {
             in_section = true;
             continue;
         }
-        if line.starts_with("## ウェーブ割当") {
+        if line.starts_with("## KAG3 との意味論差異一覧") {
             break;
         }
         if !in_section {

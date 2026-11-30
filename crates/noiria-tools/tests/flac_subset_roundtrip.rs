@@ -1,7 +1,7 @@
 //! W9 統合テスト: FLAC 風サブセットコーデックの encode (`noiria_tools::flac_enc::try_encode`)
 //! → decode (`noiria_core::codec::flac_subset::decode_wav`) の round-trip をバイト完全一致で
 //! 検証する。エンコーダ (noiria-tools) とデコーダ (noiria-core) は意図的に別クレートで
-//! 独立実装している（`docs/implementation-notes.md` 2026-07-12 配布対応 W9 参照）ため、
+//! 独立実装しているため、
 //! この統合テストが唯一「両方を同時に呼べる」場所になる。
 //!
 //! 内容:
@@ -97,7 +97,7 @@ fn sample_game_wav_files_round_trip() {
             wav.len(),
             blob.len()
         );
-        // サイズ計測ログ（`docs/implementation-notes.md` 2026-07-12 配布対応 W9 参照）:
+        // サイズ計測ログ:
         // `cargo test sample_game_wav_files_round_trip -- --nocapture` で圧縮率を確認できる。
         eprintln!(
             "[flac] {rel}: {} -> {} ({:.1}%)",
@@ -114,7 +114,7 @@ fn sample_game_wav_files_round_trip() {
 fn bgm_decode_speed_is_well_under_target() {
     // 目安: BGM 7.5MB級の pak 読出し(decode_wav)が <200ms/曲（起動・曲切替をブロックしない）。
     // CI 環境差によるフレーキーさを避けるため assert のしきい値は緩め(1000ms)に取り、
-    // 実測値はログに出力して `docs/implementation-notes.md` 2026-07-13 の計測表に転記する
+    // 実測値はログに出力する
     // （`cargo test bgm_decode_speed_is_well_under_target --release -- --nocapture` で確認）。
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../games/sample/assets/bgm");
     if !root.exists() {
@@ -306,8 +306,7 @@ fn edge_case_smooth_multitone_signal_exercises_lpc_path_round_trips() {
     // シンセ BGM を模した滑らかな複合正弦波。`noiria_tools::flac_enc` の単体テスト
     // (`high_order_correlated_signal_picks_lpc_over_fixed`) で同じ形状の信号が実際に
     // LPC 候補（次数1-8）を選ぶことを確認済み — このテストはその LPC 経路を通った
-    // ブロックを含む blob が decode 側でバイト完全一致することを保証する
-    // （`docs/implementation-notes.md` 2026-07-13 wav-flac LPC 拡張 参照）。
+    // ブロックを含む blob が decode 側でバイト完全一致することを保証する。
     let n = 6000;
     let samples: Vec<i16> = (0..n)
         .map(|i| {

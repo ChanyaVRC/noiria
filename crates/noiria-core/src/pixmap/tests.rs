@@ -136,8 +136,7 @@ fn extract_region_out_of_bounds_is_transparent_not_panic() {
 
 /// flip_h/flip_v（W5）用の非対称フィクスチャ: 2x2 の 4 隅にそれぞれ違う色を置く。
 /// 左右対称・上下対称なフィクスチャだと反転軸の取り違え（h と v の実装を入れ替える等の
-/// バグ）を検出できない教訓（MF 動画で対称フィクスチャのせいで反転バグを見逃した経緯、
-/// `docs/implementation-notes.md`「2026-07-11 W5」参照）を踏まえ、4 隅すべて非対称にする。
+/// バグ）を検出できない教訓（MF 動画で対称フィクスチャのせいで反転バグを見逃した経緯）を踏まえ、4 隅すべて非対称にする。
 fn corner_fixture() -> Pixmap {
     let mut p = Pixmap::new(2, 2);
     p.data[0..4].copy_from_slice(&[255, 0, 0, 255]); // (0,0) 左上 = 赤

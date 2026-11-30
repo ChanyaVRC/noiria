@@ -42,7 +42,6 @@ windows = { version = "0.62", features = [
 # テスト専用: codec/png.rs・codec/jpeg.rs・codec/webp.rs のクロスチェック (自作/隔離
 # デコーダと image クレートのデコード結果突き合わせ)。非テストコードからは参照しない。
 # webp feature は image クレート内部でも image-webp を使っているため、
-# 同じ実装を別経路（デコーダ設定/呼び出しコード）から叩く形のクロスチェックになる
-# （docs/implementation-notes.md 2026-07-12 W8 参照）。
+# 同じ実装を別経路（デコーダ設定/呼び出しコード）から叩く形のクロスチェックになる。
 [dev-dependencies]
 image = { workspace = true, features = ["webp"] }

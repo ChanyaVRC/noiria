@@ -3,8 +3,7 @@
 //! 外部クレート `image-webp`（image-rs 公式・純 Rust・`#![forbid(unsafe_code)]`、
 //! C 依存なし）をここでのみ使う。公開 API は [`decode_rgba`]/[`encode_lossless`] の
 //! 2 関数だけで、`image_webp` の型は一切外へ漏らさない（将来自作 VP8L 実装へ
-//! 差し替える際にこのファイルだけを書き換えれば済むようにするための安定 ABI。
-//! `docs/implementation-notes.md` 2026-07-12 配布対応 W8 参照）。
+//! 差し替える際にこのファイルだけを書き換えれば済むようにするための安定 ABI）。
 //!
 //! - デコード: ロスレス (VP8L) は完全対応。ロッシー (VP8) も `image-webp` の
 //!   対応範囲内でデコードできる（アニメーションは先頭フレームのみ、ICC/EXIF 等の

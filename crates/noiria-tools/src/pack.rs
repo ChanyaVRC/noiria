@@ -205,14 +205,12 @@ pub fn print_pack_listing(
 /// 警告は stderr へ出す（構造化して受け取りたい場合は [`pack_dir_with`]）。
 /// `webp` が true なら `.png` エントリを WebP ロスレスへ変換し、元 PNG より小さい場合
 /// だけ差し替える（サイズ悪化ゼロ保証。パス・拡張子は `.png` のまま — エンジン側は
-/// `assets::decode_image_bytes` のマジックバイト判定で振り分ける。W8、
-/// `docs/implementation-notes.md` 2026-07-12 配布対応 W8 参照）。
+/// `assets::decode_image_bytes` のマジックバイト判定で振り分ける）。
 /// `flac` が true なら `.wav` エントリを wav-flac (pak codec=2) へ可逆変換し、元 WAV より
 /// 小さい場合だけ採用する（サイズ悪化ゼロ保証。読込時に `pak::Pak::read` が元 WAV バイト列を
-/// 完全復元するので、シナリオ・`audio.rs` からは常に元の WAV に見える。W9、
-/// `docs/implementation-notes.md` 2026-07-12 配布対応 W9 参照）。
+/// 完全復元するので、シナリオ・`audio.rs` からは常に元の WAV に見える）。
 /// どちらの変換も、採用前にデコードし直して元と一致することを確認する
-/// （不一致なら変換しない。`docs/implementation-notes.md` 2026-11-20 R4）。
+/// （不一致なら変換しない）。
 pub fn pack_dir(
     game_dir: &Path,
     key: &[u8; 32],

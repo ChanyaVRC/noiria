@@ -325,8 +325,7 @@ pub(super) fn drive(
         //      登録直後は常に `Waiting` になるため ack が一切発火しなくなるバグになる）。
         //      入力ポンプが次のイベント待ちに入っている（保留ハンドルあり・バッファ空）
         //      なら、このハンドルに対して一度だけ ack を出す（V8 版 `run_script` の
-        //      イベントループラッパと同じ同期点。`docs/implementation-notes.md`
-        //      「2026-07-13 tsint tick ドレインバリア」参照）。windowed 実行では誰も
+        //      イベントループラッパと同じ同期点）。windowed 実行では誰も
         //      観測しないため挙動不変。`pump` 自体は次段（7）の終了判定で使う。
         let should_ack = {
             let mut p = pending.borrow_mut();
@@ -358,9 +357,8 @@ pub(super) fn drive(
         //    回避のバランス）。旧実装は 50ms 上限だったが、headless.rs のフレーム
         //    ループ（16ms 刻み）より粗いポーリング間隔だと、`--autotest` が送る
         //    move/click イベントの取りこぼし〜処理までの遅延がフレームより長くなり得て
-        //    dist（tsint 専用）ビルドの `--autotest` フレーム差異の主要因の一つだった
-        //    （`docs/implementation-notes.md`「2026-07-13 dist フレーム差異の調査と
-        //    headless 決定論化」参照）。IDLE_POLL_MAX をフレーム刻みより十分小さくして
+        //    dist（tsint 専用）ビルドの `--autotest` フレーム差異の主要因の一つだった。
+        //    IDLE_POLL_MAX をフレーム刻みより十分小さくして
         //    この遅延の上限を縮める。
         if !resolved_any {
             // ヘッドレスの tick ドレインバリア: このループの先頭で読んだ `tick_req`

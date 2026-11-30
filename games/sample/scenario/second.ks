@@ -35,7 +35,7 @@
 [cm]
 ; ---- W4 デモ: input（自作テキスト入力モーダル） ----
 ; どこをクリックしても現在の内容で確定する設計（--autotest の固定クリック座標でも
-; ハングしない。docs/implementation-notes.md 参照）。
+; ハングしない）。
 [input title="W4 デモ" prompt="お名前を入力してください（クリックで確定）" initial="ゲスト" name="f.demoName"]
 [chat]入力欄のデモにお答えいただきありがとうございます（input、W4）。[l][r]
 [cm]
