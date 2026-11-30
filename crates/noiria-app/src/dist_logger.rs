@@ -1,5 +1,4 @@
 //! 配布ビルド専用の自前ファイルロガー（`dist` feature、`env_logger` の代替）。
-//! `docs/implementation-notes.md` 2026-07-12 配布対応 W7 参照。
 //!
 //! `game_id` が確定する前（`GameDir::open` 自体が失敗した場合など）のログは exe 隣接
 //! `noiria-startup.log` に書く。`GameDir::open` 成功後は [`FileLogger::switch_to_game_log`]

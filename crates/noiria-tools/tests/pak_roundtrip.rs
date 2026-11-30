@@ -10,12 +10,11 @@
 //! 生バイトは一致しなくなるのが期待通りの挙動のため）。WebP 変換を有効にした場合の等価性は
 //! 別テスト `packed_sample_game_with_webp_matches_directory_by_decoded_pixels` で、
 //! 生バイトではなく `load_image_rgba` のデコード結果（ピクセル）が一致することを検証する
-//! （ロスレスなので完全一致するはず。`docs/implementation-notes.md` 2026-07-12 W8 参照）。
+//! （ロスレスなので完全一致するはず）。
 //!
 //! W9: wav-flac (codec=2) はデコード時に**元 WAV バイト列を完全復元する**ため、webp とは
 //! 違い `read_bytes` の生バイト比較でも変換 ON/OFF に関わらず等しくなるはず。それを直接
-//! 検証するのが `packed_sample_game_with_flac_matches_directory_backend_byte_for_byte`
-//! （`docs/implementation-notes.md` 2026-07-12 配布対応 W9 参照）。
+//! 検証するのが `packed_sample_game_with_flac_matches_directory_backend_byte_for_byte`。
 
 use std::path::{Path, PathBuf};
 

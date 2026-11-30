@@ -55,8 +55,7 @@ function videoWaitKind(value: string | undefined): api.VideoEventKind | "any" | 
  * （未指定の属性は現在値を維持する。KAG の font/style タグの慣習に合わせる）。
  * hex カラーのパースは `p.hexColor`（player.ts のインスタンスメソッド）経由で行う。
  * `noiria:kag/player` を値として import すると player.ts → tags.ts → player.ts の
- * 循環 import になり tsint 実行時に `TypeError` になるため（実機で確認済み、
- * `docs/implementation-notes.md` 参照）、値の import はせず `p` 経由でアクセスする。 */
+ * 循環 import になり tsint 実行時に `TypeError` になるため（実機で確認済み）、値の import はせず `p` 経由でアクセスする。 */
 function applyFontAttrs(
   p: KagPlayer,
   target: FontState,
@@ -950,7 +949,7 @@ export function makeTags(p: KagPlayer): Record<string, TagHandler> {
 
     // ---- フロー ----
     // store=false（W6）: 着地先ラベルの通過で 1 回だけ自動スナップショット更新を止める
-    // （KAG3 準拠、`docs/implementation-notes.md`「2026-07-11 W6」参照）。
+    // （KAG3 準拠）。
     jump: (a) => {
       p.clearMessage();
       if (a.store === "false") p.markStoreFalse();
@@ -1154,7 +1153,7 @@ export function makeTags(p: KagPlayer): Record<string, TagHandler> {
     // ---- ストア系 (Wave 6、tempsave/tempload は W7 で KAG3 準拠に修正) ----
     // place=（数値、既定 0）が 0 以上ならディスクの "temp{place}" スロット、負数なら
     // メモリのみの tempSlots を使う（KAG3 で「負の place はメモリ専用スロット」という慣習に
-    // 対応。docs/implementation-notes.md「2026-07-12」参照）。
+    // 対応）。
     tempsave: (a) => {
       if (p.guardStore("tempsave")) return;
       const place = num(a.place, 0);
@@ -1184,8 +1183,7 @@ export function makeTags(p: KagPlayer): Record<string, TagHandler> {
       api.sys.log(`[disablestore] enabled=${disabled}`);
     },
     // [record]/[goback]: trail（履歴リング、goback 用）への明示記録/消費。
-    // startanchor/gotostart（下記）とは独立（W7 で分離、docs/implementation-notes.md
-    // 「2026-07-12」参照）。
+    // startanchor/gotostart（下記）とは独立（W7 で分離）。
     record: () => {
       p.pushTrail();
       api.sys.log("[record]");
@@ -1259,8 +1257,7 @@ export function makeTags(p: KagPlayer): Record<string, TagHandler> {
     },
     // 新規 op sys.saveDelete（W7）でスロットファイルを実削除する（KAG3 準拠、真の削除）。
     // 削除後はセーブメニュー上も「（空きスロット）」表示に戻る（旧実装は空 JSON 書き込みの
-    // 代替で日付・タイトル空欄のスロットが残り続けていた。docs/implementation-notes.md
-    // 「2026-07-12」参照）。
+    // 代替で日付・タイトル空欄のスロットが残り続けていた）。
     erasebookmark: (a) => {
       if (p.guardStore("erasebookmark")) return;
       const slot = `save${num(a.place, 0)}`;
@@ -1474,7 +1471,7 @@ export function makeTags(p: KagPlayer): Record<string, TagHandler> {
   // for-of の const 束縛をクロージャで捕まえるのではなく、forEach のコールバック引数
   // （呼び出しごとに新しい束縛）を使う。tsint 実機検証で for-of + クロージャの組み合わせが
   // 全ハンドラが最終イテレーションの値を共有してしまう問題を確認したため（V8 は正しく
-  // イテレーションごとに束縛が分かれる。docs/implementation-notes.md「2026-07-11 W6」参照）。
+  // イテレーションごとに束縛が分かれる）。
   Object.entries(STUB_REASONS).forEach(([name, reason]) => {
     handlers[name] = () => {
       if (warnedStubs.has(name)) return;

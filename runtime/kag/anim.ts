@@ -2,7 +2,7 @@
 // レイヤ単位のフレームループ管理。buttons.ts と同じ「自己完結モジュール」パターン
 // （`api` だけに依存し、`KagPlayer` 型には依存しない）を踏襲する。import は
 // player.ts → anim.ts の一方向のみ（player.ts ⇄ tags.ts の循環 import 事故と同じ罠を
-// 避ける、`docs/implementation-notes.md`「2026-07-11 W1」参照）。
+// 避ける）。
 
 import * as api from "noiria:api";
 

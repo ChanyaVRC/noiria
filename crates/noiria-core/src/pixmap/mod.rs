@@ -395,7 +395,7 @@ impl Pixmap {
     /// `stay=staynone`（旧ページも押し出されるように動く）は、このエンジンのページ合成が
     /// 常に画面全面を覆う不透明フレーム同士のブレンドである以上、旧ページをずらしても
     /// 可視結果は本質的に変わらない（隙間ができない）ため、値は受理するが描画上は区別しない
-    /// （`docs/kag-tag-compat.md`「trans」備考、`docs/implementation-notes.md`「2026-07-11 W5」参照）。
+    /// （`docs/kag-tag-compat.md`「trans」備考）。
     pub fn scroll_from(&mut self, old: &Pixmap, new: &Pixmap, dir: ScrollDir, t: f32) {
         let t = t.clamp(0.0, 1.0);
         let w = self.width as f32;

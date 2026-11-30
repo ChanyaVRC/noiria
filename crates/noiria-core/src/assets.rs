@@ -6,7 +6,7 @@
 //! `GameDir` の 1 点に集約する。内部は `Backend` enum で抽象化されており、
 //! `Backend::Dir`（実ディレクトリ）と `Backend::Pak`（W6 で追加した NPK1 暗号化 pak、
 //! `crate::pak`）の 2 種類がある（呼び出し側から絶対パスの受け渡しを撲滅するのが
-//! 狙い。`docs/implementation-notes.md`「2026-07-12 配布対応 W5」「同 W6」参照）。
+//! 狙い）。
 
 use std::collections::HashSet;
 use std::fs;
@@ -110,8 +110,7 @@ enum Backend {
     Dir(PathBuf),
     /// `pseudo_root` は pak ファイル自身の実パス。実ディレクトリではないが、
     /// V8/tsint モジュールローダが `file://` 基点 URL を組み立てるためだけに
-    /// `GameDir::root()` 経由で使う（実ファイルアクセスには使われない。
-    /// `docs/implementation-notes.md` 2026-07-12 W6 参照）。
+    /// `GameDir::root()` 経由で使う（実ファイルアクセスには使われない）。
     Pak {
         pak: Pak,
         pseudo_root: PathBuf,
@@ -250,7 +249,7 @@ impl GameDir {
     /// 統一されている）。`Backend::Pak` では実ディレクトリではなく pak ファイル自身の
     /// 実パスを返す「疑似ルート」（`file://` URL の組み立てに使うだけで、実際にこの
     /// パスへファイルアクセスすることはない。全読込は `read_text` 等が pak 内部から
-    /// 行う。`docs/implementation-notes.md` 2026-07-12 W6 参照）。
+    /// 行う）。
     pub fn root(&self) -> &Path {
         match self.backend.as_ref() {
             Backend::Dir(root) => root,
@@ -399,8 +398,7 @@ impl GameDir {
     /// `Backend::Pak` は pak から読んだバイト列を `codec::video::open_video`
     /// （`Vec<u8>` 全所有版、AVI/IVF 対応）に渡す。MP4 等 Media Foundation でしか
     /// 再生できない形式は実ファイルパスが無いと開けないため、pak 内からは明確な
-    /// エラーにする（一時ファイルへの書き出しは行わない方針。
-    /// `docs/implementation-notes.md` 2026-07-12 W6 参照）。
+    /// エラーにする（一時ファイルへの書き出しは行わない方針）。
     pub fn open_video(&self, rel: &str) -> Result<Box<dyn VideoSource>> {
         match self.backend.as_ref() {
             Backend::Dir(_) => {
@@ -445,8 +443,8 @@ impl GameDir {
 
 /// PNG/JPEG/WebP のマジックバイトを見て対応デコーダへ振り分ける（`load_image_rgba` の
 /// `Backend::Dir`/`Backend::Pak` 共通処理）。拡張子ではなくマジックバイトで判定する
-/// ため、pack が `.png` パスのまま中身だけ WebP に差し替えても正しく振り分けられる
-/// （`docs/implementation-notes.md` 2026-07-12 配布対応 W8 参照）。`label` はエラー
+/// ため、pack が `.png` パスのまま中身だけ WebP に差し替えても正しく振り分けられる。
+/// `label` はエラー
 /// メッセージ表示用（`Backend::Dir` は実パス、`Backend::Pak` は pak 内相対パスを渡す）。
 fn decode_image_bytes(bytes: &[u8], label: &str) -> Result<(u32, u32, Vec<u8>)> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {

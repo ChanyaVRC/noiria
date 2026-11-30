@@ -9,8 +9,7 @@
 //! `.res` は `cargo:rustc-link-arg-bins` で MSVC のリンカ (`link.exe`) へ直接
 //! 渡す（`link.exe` は `.res` をそのままリンク入力として受け付ける）。
 //! `windows-gnu`/Linux ターゲットでは何もしない（GNU ターゲットは `.res` の
-//! 直接リンクに対応する標準経路が無く、本ウェーブのスコープ外。
-//! `docs/implementation-notes.md` 2026-07-13 参照）。
+//! 直接リンクに対応する標準経路が無く、スコープ外）。
 
 use std::env;
 use std::fs;

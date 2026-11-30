@@ -397,7 +397,7 @@ impl Scene {
     /// `copy_position`: メッセージレイヤはネイティブ位置 (x/y) を TS 側の `MessageLayer.cfg`
     /// が別途権威的に管理しており（`applyMessageLayerConfig` が再適用する）、ここで x/y を
     /// 上書きすると次に cfg が再適用されるまで両者がズレたままになる既知バグがあった
-    /// （W4 で発見、`docs/implementation-notes.md`「2026-07-11 W5」参照）。呼び出し側
+    /// （W4 で発見）。呼び出し側
     /// （`tags.ts` の copylay ハンドラ）はコピー先がメッセージレイヤの場合に false を渡す。
     pub fn copy_layer(
         &mut self,

@@ -11,8 +11,7 @@ use crate::script::state::{InputRx, InputWaitEpoch};
 
 /// 次の入力イベントを待つ。チャンネルが閉じたら kind="quit" を返す。
 ///
-/// ヘッドレス専用のロックステップ同期（`docs/implementation-notes.md`
-/// 「2026-07-13 headless ロックステップ完全決定論化」参照）: このオペが呼ばれた時点
+/// ヘッドレス専用のロックステップ同期: このオペが呼ばれた時点
 /// （＝TS 側の入力ポンプ `runtime/api.ts::InputHub.pump` が次のイベント待ちに入った
 /// 時点）で `InputWaitEpoch` を 1 進める。ack 自体はここでは出さない — ポンプは
 /// イベントをハンドラへ配送した直後にこのオペを再度呼ぶが、KAG プレイヤの本処理

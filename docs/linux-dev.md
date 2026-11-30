@@ -1,8 +1,7 @@
 # Linux (WSL2) 開発・検証手順
 
 Noiria はヘッドレス（`--autotest`）に加え、GUI ウィンドウ（`run_windowed`）・
-音声出力も Linux で動く（配布対応 W1: フォント / W2: X11 ウィンドウ+入力 /
-W3: ALSA 音声）。Windows は Win32 直叩き + WASAPI 直叩き、Linux/Unix は
+音声出力も Linux で動く。Windows は Win32 直叩き + WASAPI 直叩き、Linux/Unix は
 X11 コアプロトコル自作（libX11/xcb 非リンク） + ALSA (`libasound`) の
 dlopen 実行時ロード（リンク時依存なし）でそれぞれ実装している。このドキュメントは
 WSL2 Ubuntu での `cargo test` / `--autotest` / X11 (Xvfb) / ALSA (null デバイス)
@@ -12,7 +11,7 @@ WSL2 Ubuntu での `cargo test` / `--autotest` / X11 (Xvfb) / ALSA (null デバ�
 （`./scripts/wsl-test.sh` や `wsl -e bash -lc "/mnt/c/.../wsl-test.sh"`）と、
 環境によっては `bash: line 1: C:/Program: No such file or directory` という
 不可解なエラーで失敗することがある（DrvFs 上のシェバン実行と WSL の Windows
-PATH interop が絡む相性問題、W2 で発見）。**必ず `bash scripts/wsl-test.sh`
+PATH interop が絡む相性問題）。**必ず `bash scripts/wsl-test.sh`
 のように bash を明示して呼び出すこと。**
 
 ## 前提
@@ -70,7 +69,7 @@ cp -r "$HOME/noiria-autotest" "/mnt/c/Users/<you>/Documents/BuildSoft/noiria/tar
 ## 日本語フォント（重要）
 
 `--autotest` のスクリーンショットで日本語が描画されるには、Linux 側に **TrueType (`glyf`) アウトラインの CJK フォント**が
-必要（W1 で `font/registry.rs` が per-OS のシステムフォントディレクトリ
+必要（`font/registry.rs` が per-OS のシステムフォントディレクトリ
 [`/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts`, `~/.fonts`] を
 再帰走査し、`Noto Sans CJK JP` → `Noto Sans JP` → `TakaoGothic` → `IPAGothic` →
 `VL Gothic` の順にフォールバックする）。
@@ -84,8 +83,8 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-ipa
 ```
 
 sudo が使えない/インストールできない環境では、**ゲームローカルフォント**機能
-（`games/<game>/fonts/*.ttf|ttc` を同梱すると自動的にシステムフォントより優先される、
-W1 の本命機能）を使って検証できる。例えば Windows 側の游ゴシックを一時的にコピーする:
+（`games/<game>/fonts/*.ttf|ttc` を同梱すると自動的にシステムフォントより優先される）
+を使って検証できる。例えば Windows 側の游ゴシックを一時的にコピーする:
 
 ```bash
 mkdir -p games/sample/fonts
@@ -97,7 +96,7 @@ cp /mnt/c/Windows/Fonts/YuGothM.ttc games/sample/fonts/
 ## システムフォントが 1 件も見つからない場合
 
 `FontRegistry::scan_system_fonts()` は走査した全ディレクトリを添えて `warn` ログを出す
-（「黙って文字が消える」状態を避けるための W1 の変更）。ログに `システムフォントが1件も
+（「黙って文字が消える」状態を避けるため）。ログに `システムフォントが1件も
 見つかりませんでした` が出た場合は、上記のいずれかの方法でフォントを用意すること。
 
 ## X11 ウィンドウ（GUI）の検証: Xvfb
@@ -138,7 +137,7 @@ X11 系のテストは環境変数 `NOIRIA_X11_TEST_DISPLAY` が設定されて�
 （ステップ 1）ではこの変数を設定しないため、Xvfb の有無にかかわらず安全に
 実行できる。
 
-## ALSA 音声（W3）
+## ALSA 音声
 
 `audio.rs` の出力層は Unix では `alsa_out.rs` を使う。`libasound.so.2`
 （無ければ `libasound.so`）を **dlopen で実行時ロード**するのみで、
@@ -159,7 +158,7 @@ root 不要のベンダリング経路で確保した上で）自動実行し、
 Xvfb 上の windowed 実行と組み合わせた統合スモーク（`NOIRIA_ALSA_DEVICE=null`
 のまま 10 秒 `run_windowed` を実行しログにデバイス open 成功の証跡が
 出ることを確認）まで行う。libasound が全く用意できない環境では
-両方とも自動 skip される（`docs/linux-dev.md` 本節と同じ設計）。
+両方とも自動 skip される。
 
 実機の音声デバイスで実際に音が鳴るかどうかの確認（`NOIRIA_ALSA_DEVICE`
 省略時の `"default"`、通常は PulseAudio/PipeWire の ALSA ブリッジ経由）は、
@@ -169,10 +168,9 @@ Xvfb 上の windowed 実行と組み合わせた統合スモーク（`NOIRIA_ALS
 
 ## 既知の制約（WSL2 環境依存）
 
-- `sudo` にパスワードが必要な環境では apt install が非対話実行できない（このドキュメントの
-  検証時点の環境がそうだった）。CI 等で自動化する場合は事前にフォントをイメージへ
+- `sudo` にパスワードが必要な環境では apt install が非対話実行できない。CI 等で自動化する場合は事前にフォントをイメージへ
   焼き込むか、`NOPASSWD` sudoers を用意すること。X11 検証（Xvfb）・ALSA 検証
-  （libasound）は上記の通り sudo 無しでも動く経路を用意済み。
+  （libasound）は上記の通り sudo 無しでも動く経路を用意している。
 - WSLg 実窓（`:0`）での実際の見た目・操作感・音の目視/聴取確認は、本ドキュメントの
   自動化検証ではカバーしない（Xvfb は隔離ディスプレイであり実デスクトップに
   描画されないため。ALSA も null デバイスのみで実音は出さない）。ユーザー自身が

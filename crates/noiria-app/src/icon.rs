@@ -100,8 +100,7 @@ fn nearest_resize(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h: u32) ->
 /// AND マスクは全 0 = アルファチャンネルのみで透過を表現。`.ico`/`.res` 内の
 /// アイコン実体と同一フォーマット）。`crates/noiria-tools/src/bin/gen_icon.rs` にも
 /// 同じロジックの複製がある（gen-icon はオフライン生成用の別クレートで、
-/// クレート境界をまたいで共有する価値より複製の単純さを優先した。
-/// `docs/implementation-notes.md` 2026-07-13 参照）。
+/// クレート境界をまたいで共有する価値より複製の単純さを優先した）。
 #[cfg(windows)]
 pub(crate) fn build_dib_icon_image(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(40 + (w * h * 4) as usize);

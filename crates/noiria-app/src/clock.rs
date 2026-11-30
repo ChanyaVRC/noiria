@@ -8,9 +8,7 @@
 //! 両方から共有される 1 個の `Arc<AtomicU64>` を指し、**headless.rs のフレーム
 //! ループだけ**がフレームごとに固定刻み（16ms）で進める。実時間の
 //! `thread::sleep` のブレやスクリプトスレッドとの相対スケジューリング差から
-//! 「現在時刻」の値そのものを切り離すことで、run 間のフレーム差異を減らす
-//! （根拠は `docs/implementation-notes.md`「2026-07-13 dist フレーム差異の調査と
-//! headless 決定論化」参照）。
+//! 「現在時刻」の値そのものを切り離すことで、run 間のフレーム差異を減らす。
 //!
 //! JS/tsint 側のタイマー（`sys.wait`/`op_wait`、tsint のタイマーヒープ、
 //! audio_wait_end の猶予）の期限計算はこの Clock を基準にする（`Clock::Real` では
@@ -26,8 +24,7 @@
 //! するための起床トリガ。`advance()` は `nanos` を進めた**直後**に必ず最新値を
 //! `send` する（`watch` は最新値だけを保持するので lost-wakeup が無い）。判定は
 //! 起こされた後に読む `now()`（＝ `nanos` の値）で行うので、`tx` 自体は「起こす」
-//! 役目だけを持ち、時刻の正のソースは引き続き `nanos` 一本のまま
-//! （`docs/implementation-notes.md`「2026-07-13 V8 完全決定論化」参照）。
+//! 役目だけを持ち、時刻の正のソースは引き続き `nanos` 一本のまま。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -62,8 +59,7 @@ impl Clock {
 
     /// 通常実行（windowed/テスト）かどうか。`op_wait`（V8 版）が実時間スリープ
     /// （`Clock::Real`、既存挙動）と仮想時刻の watch 起床待ち（`Clock::Virtual`）を
-    /// 選ぶのに使う（`docs/implementation-notes.md`「2026-07-13 headless
-    /// ロックステップ完全決定論化」参照）。
+    /// 選ぶのに使う。
     #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
     pub(crate) fn is_real(&self) -> bool {
         matches!(self, Clock::Real)

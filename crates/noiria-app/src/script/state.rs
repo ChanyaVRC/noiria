@@ -20,7 +20,6 @@ pub(crate) struct InputRx(pub Rc<tokio::sync::Mutex<UnboundedReceiver<InputEvent
 /// 入力ポンプが次のイベント待ちに入る）たびに 1 増える世代カウンタ。
 /// `run_script` のイベントループラッパが「この世代でまだ ack していない状態で
 /// イベントループが Pending（＝マイクロタスクを全て消化して静止）になった」瞬間に
-/// `EngineState::input_sync.ack()` を呼ぶ（`docs/implementation-notes.md`
-/// 「2026-07-13 headless ロックステップ完全決定論化」参照）。
+/// `EngineState::input_sync.ack()` を呼ぶ。
 #[derive(Clone, Default)]
 pub(crate) struct InputWaitEpoch(pub Rc<Cell<u64>>);

@@ -1,6 +1,6 @@
 //! W9 (LPC 拡張前) 形式の pak が新デコーダ (LPC 拡張後の
 //! `noiria_core::codec::flac_subset::decode_wav`) でも引き続き読めることを検証する
-//! 後方互換テスト。`docs/implementation-notes.md` 2026-07-13 wav-flac LPC 拡張 参照。
+//! 後方互換テスト。
 //!
 //! ## なぜ現行の `noiria_tools::flac_enc` を使わないのか
 //! 現行のエンコーダは LPC 拡張後の実装であり、そのまま使うと「新エンコーダの出力を

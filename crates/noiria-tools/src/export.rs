@@ -9,8 +9,6 @@
 //! 5. `out/<target>.tmp/{exe, game.pak, THIRD-PARTY.txt, README.txt}` に全部書いてから
 //!    `out/<target>/` と入れ替える（途中で失敗しても旧出力は無傷。exe と pak の鍵が
 //!    食い違う配布物を残さない）
-//!
-//! `docs/implementation-notes.md`「2026-07-12 配布対応 W7」参照。
 
 use std::fs;
 use std::io;

@@ -190,7 +190,7 @@ export const layer = {
   },
   /// 別レイヤ間で内容をコピーする (KAG の [copylay]、W3。W5 で copyPosition を追加)。
   /// copyPosition=false（既定 true）はコピー先の x/y を変えない（メッセージレイヤ宛の
-  /// 既知バグ修正、`docs/implementation-notes.md`「2026-07-11 W5」参照）。
+  /// 既知バグ修正）。
   copy(srcId: number, srcPage: Page, dstId: number, dstPage: Page, copyPosition = true): void {
     ops.op_layer_copy(srcId, srcPage, dstId, dstPage, copyPosition);
   },

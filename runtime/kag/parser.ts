@@ -32,7 +32,7 @@ const ISCRIPT_CLOSE_RE = /^\[endscript\s*\]$/;
  * lines[startIdx] 以降を、末尾が [endscript]（または @endscript）の行に一致するまで
  * 生テキストのまま連結する（KAG タグとして解釈しない。`[`/`]` を含む TS コードを
  * 誤ってタグ扱いしないための専用モード）。閉じタグが見つからない場合はファイル終端まで
- * 本文として扱う（`docs/implementation-notes.md`「2026-07-11 W6」参照）。
+ * 本文として扱う。
  */
 function collectIscriptBody(lines: string[], startIdx: number): { code: string; endIdx: number } {
   const body: string[] = [];
