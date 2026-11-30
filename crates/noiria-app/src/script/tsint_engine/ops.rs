@@ -4,11 +4,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use noiria_core::audio::channel_index;
+use tsint::Interpreter;
 use tsint::value::Value;
 use tsint::vm::{HostPromise, Vm};
-use tsint::Interpreter;
 
-use crate::script::engine_state::{video_optional_frame, EngineError, EngineState};
+use crate::script::engine_state::{EngineError, EngineState, video_optional_frame};
 use crate::script::numconv::{to_time_ms, wait_duration};
 
 use super::convert::*;

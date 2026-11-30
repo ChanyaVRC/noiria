@@ -6,7 +6,7 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use crossbeam_channel::Sender;
 
 // --- オペコード ---
@@ -681,6 +681,7 @@ pub(crate) fn reader_loop(mut stream: UnixStream, tx: Sender<XEvent>) {
 #[cfg(test)]
 mod decode_tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn decodes_key_events_with_time_and_state() {
@@ -688,21 +689,21 @@ mod decode_tests {
         d[1] = 37;
         d[4..8].copy_from_slice(&123_456u32.to_le_bytes());
         d[28..30].copy_from_slice(&0x8u16.to_le_bytes());
-        assert!(matches!(
+        assert_matches!(
             decode_event(EV_KEY_PRESS, &d),
             XEvent::KeyPress {
                 keycode: 37,
                 state: 0x8,
                 time: 123_456
             }
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             decode_event(EV_KEY_RELEASE, &d),
             XEvent::KeyRelease {
                 keycode: 37,
                 time: 123_456
             }
-        ));
+        );
     }
 
     #[test]
@@ -710,14 +711,14 @@ mod decode_tests {
         let mut d = [0u8; 32];
         d[20..22].copy_from_slice(&1920u16.to_le_bytes());
         d[22..24].copy_from_slice(&1080u16.to_le_bytes());
-        assert!(matches!(
+        assert_matches!(
             decode_event(EV_CONFIGURE_NOTIFY, &d),
             XEvent::ConfigureNotify {
                 width: 1920,
                 height: 1080
             }
-        ));
-        assert!(matches!(decode_event(EV_FOCUS_OUT, &d), XEvent::FocusOut));
+        );
+        assert_matches!(decode_event(EV_FOCUS_OUT, &d), XEvent::FocusOut);
     }
 
     #[test]

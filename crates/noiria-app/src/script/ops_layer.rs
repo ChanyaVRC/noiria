@@ -1,11 +1,11 @@
 //! レイヤ操作 ops。レイヤは fore/back の両ページに対で存在する。
 //! 実処理は `engine_state::EngineState` に委譲する（V8 非依存のロジック）。
 
-use deno_core::{op2, OpState};
+use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
 
 use crate::script::engine_state::{BlitClip, EngineState, ImageLoadOpts, LayerProps, MoveArgs};
-use crate::script::numconv::{to_coord, to_i32, to_time_ms, to_u32, to_u8};
+use crate::script::numconv::{to_coord, to_i32, to_time_ms, to_u8, to_u32};
 use crate::script::util::err;
 
 #[op2(fast)]

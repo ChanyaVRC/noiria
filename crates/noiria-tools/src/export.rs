@@ -14,11 +14,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use noiria_core::assets::GameConfig;
 use noiria_core::pak;
 
-use crate::pack::{pack_dir_with, ExcludedEntry, PackOptions, PackedEntry};
+use crate::pack::{ExcludedEntry, PackOptions, PackedEntry, pack_dir_with};
 use crate::third_party::THIRD_PARTY_TXT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -188,7 +188,7 @@ fn windows_process_prng() -> Result<[u8; 32]> {
     // 公式ドキュメントの宣言は `BOOL ProcessPrng(PBYTE pbData, SIZE_T cbData)`（BOOL = i32）で、
     // 実体は bcryptprimitives.dll。この DLL には import lib が無いので raw-dylib で結ぶ。
     #[link(name = "bcryptprimitives", kind = "raw-dylib")]
-    extern "system" {
+    unsafe extern "system" {
         fn ProcessPrng(pb_data: *mut u8, cb_data: usize) -> i32;
     }
     let mut buf = [0u8; 32];
@@ -230,9 +230,7 @@ pub fn patch_key_slot(binary: &mut [u8], key: &[u8; 32]) -> Result<()> {
         1 => {
             let key_off = positions[0] + magic.len();
             if binary.len() < key_off + key.len() {
-                bail!(
-                    "KEY_SLOT の鍵領域が途中で切れています（32 バイトの領域が必要です）"
-                );
+                bail!("KEY_SLOT の鍵領域が途中で切れています（32 バイトの領域が必要です）");
             }
             binary[key_off..key_off + 32].copy_from_slice(key);
             Ok(())

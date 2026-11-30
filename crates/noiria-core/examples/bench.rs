@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use noiria_core::codec::{inflate, jpeg, png, vorbis};
-use noiria_core::compose::{compose_frame, ComposeBufs};
+use noiria_core::compose::{ComposeBufs, compose_frame};
 use noiria_core::crypto;
 use noiria_core::font::registry::FontRegistry;
 use noiria_core::mixer::{BufferSource, Mixer, Resampler};
@@ -17,7 +17,7 @@ use noiria_core::scale::scale_bilinear;
 use noiria_core::scene::{LayerKind, Page, Scene, TextContent, TextReveal};
 use noiria_core::text::{TextEngine, TextSegment, TextStyle};
 use noiria_core::transition::{TransMethod, Transition};
-use noiria_core::uiraster::{render_panel, PanelSpec};
+use noiria_core::uiraster::{PanelSpec, render_panel};
 
 fn noise(w: u32, h: u32, seed: &mut u64, alpha: bool) -> Pixmap {
     let mut lcg = move || {

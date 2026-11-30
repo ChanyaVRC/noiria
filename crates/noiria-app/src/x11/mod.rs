@@ -13,4 +13,4 @@ mod keymap;
 mod proto;
 mod window;
 
-pub(crate) use window::{run_windowed, WindowedParams};
+pub(crate) use window::{WindowedParams, run_windowed};

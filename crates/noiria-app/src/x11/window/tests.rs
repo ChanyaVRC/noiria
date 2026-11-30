@@ -12,10 +12,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::unbounded;
-use tokio::sync::{mpsc::unbounded_channel, Notify};
+use tokio::sync::{Notify, mpsc::unbounded_channel};
 
 use super::super::{conn, proto};
-use super::{intern, run_windowed, WindowedParams};
+use super::{WindowedParams, intern, run_windowed};
 
 fn test_display() -> Option<String> {
     std::env::var("NOIRIA_X11_TEST_DISPLAY")
@@ -157,7 +157,6 @@ fn wait_for_clean_root(display: &str) {
 fn client_message_wm_delete_window_forwards_window_close_then_forces_quit() {
     let display = require_xvfb!();
     wait_for_clean_root(&display);
-    std::env::set_var("NOIRIA_X11_TEST_DISPLAY", &display);
 
     let scene = Arc::new(Mutex::new(noiria_core::scene::Scene::new(320, 240)));
     let (input_tx, mut input_rx) = unbounded_channel();
@@ -227,7 +226,6 @@ fn client_message_wm_delete_window_forwards_window_close_then_forces_quit() {
 fn net_wm_icon_property_matches_app_icon() {
     let display = require_xvfb!();
     wait_for_clean_root(&display);
-    std::env::set_var("NOIRIA_X11_TEST_DISPLAY", &display);
 
     let scene = Arc::new(Mutex::new(noiria_core::scene::Scene::new(320, 240)));
     let (input_tx, _input_rx) = unbounded_channel();
@@ -495,7 +493,6 @@ struct Running {
 
 /// 320x240 の赤一色シーンで `run_windowed`（Xvfb 上、可視）を起動する。
 fn spawn_red_window(display: &str) -> Running {
-    std::env::set_var("NOIRIA_X11_TEST_DISPLAY", display);
     wait_for_clean_root(display);
     let mut scene = noiria_core::scene::Scene::new(320, 240);
     let id = scene.alloc_layer(noiria_core::scene::LayerKind::Image);

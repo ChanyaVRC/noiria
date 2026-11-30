@@ -3,7 +3,7 @@
 use image::imageops::{self, FilterType};
 use image::{Rgba, RgbaImage};
 
-use super::chara::{render_sprites_styled, Expr, Style, Who};
+use super::chara::{Expr, Style, Who, render_sprites_styled};
 
 const GLYPHS: &[(char, [u8; 7])] = &[
     ('A', [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]),

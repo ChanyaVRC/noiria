@@ -1,5 +1,6 @@
 //! スレッド間ブリッジ: メイン(Win32) ⇔ スクリプト(V8) ⇔ オーディオ。
 
+use std::mem::DropGuard;
 #[cfg(windows)]
 use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -147,7 +148,7 @@ pub(crate) struct InputEvent {
 /// ため挙動に影響しない。
 #[derive(Default)]
 struct InputSyncInner {
-    gen: AtomicU64,
+    generation: AtomicU64,
     mu: Mutex<()>,
     cv: Condvar,
 }
@@ -162,14 +163,14 @@ impl InputSync {
 
     /// スクリプトスレッド側: 「次の入力待ちへ戻った」ことを記録し、待機中の headless を即座に起こす。
     pub(crate) fn ack(&self) {
-        self.0.gen.fetch_add(1, Ordering::SeqCst);
+        self.0.generation.fetch_add(1, Ordering::SeqCst);
         let _guard = self.0.mu.lock_unpoisoned();
         self.0.cv.notify_all();
     }
 
     /// headless.rs 側: 現在の世代値を読む。
     pub(crate) fn generation(&self) -> u64 {
-        self.0.gen.load(Ordering::SeqCst)
+        self.0.generation.load(Ordering::SeqCst)
     }
 
     /// headless.rs 側: 世代が `gen_before` より進むまで `timeout` 上限で Condvar 待機する。
@@ -265,10 +266,10 @@ impl TickSync {
     /// **後**に呼ぶ（型のドキュメント参照。呼び出し順は `headless.rs` を参照し、
     /// 変更しないこと）。V8 は [`request_for`][Self::request_for] を使う。
     pub(crate) fn request(&self) -> u64 {
-        let gen = self.0.requested.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = self.0.requested.fetch_add(1, Ordering::SeqCst) + 1;
         let _g = self.0.req_notify.0.lock_unpoisoned();
         self.0.req_notify.1.notify_all();
-        gen
+        generation
     }
 
     /// headless 側: 入力送信やトランジション完了などで tsint の待機ループを即座に起こす。
@@ -336,9 +337,9 @@ impl TickSync {
     /// [`react`][Self::react] を使う（`remaining` を経由せずここを直接呼ぶと
     /// 「全 `op_wait` が反応し終わるまで待つ」保証が壊れるため、V8 からは
     /// 呼ばないこと）。
-    pub(crate) fn mark_complete(&self, gen: u64) {
-        let prev = self.0.completed.fetch_max(gen, Ordering::SeqCst);
-        if gen > prev {
+    pub(crate) fn mark_complete(&self, generation: u64) {
+        let prev = self.0.completed.fetch_max(generation, Ordering::SeqCst);
+        if generation > prev {
             let _g = self.0.done_notify.0.lock_unpoisoned();
             self.0.done_notify.1.notify_all();
         }
@@ -351,17 +352,17 @@ impl TickSync {
     /// 呼ばれないため、engine-v8 未使用ビルドでは未使用になる（dead_code を
     /// 明示的に許可する）。
     #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
-    pub(crate) fn react(&self, gen: u64) {
+    pub(crate) fn react(&self, generation: u64) {
         let complete = {
             let mut state = self.0.v8.lock_unpoisoned();
-            if state.generation != gen {
+            if state.generation != generation {
                 return;
             }
             state.remaining -= 1;
             state.remaining <= 0
         };
         if complete {
-            self.mark_complete(gen);
+            self.mark_complete(generation);
         }
     }
 
@@ -369,9 +370,9 @@ impl TickSync {
     /// barrier を開けると、その Promise 継続が次の仮想 tick へずれる。外側の
     /// `poll_event_loop` がマイクロタスクを drain するまで反応を保留する。
     #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
-    pub(crate) fn defer_react(&self, gen: u64) {
+    pub(crate) fn defer_react(&self, generation: u64) {
         let mut state = self.0.v8.lock_unpoisoned();
-        if state.generation != gen {
+        if state.generation != generation {
             return;
         }
         state.deferred += 1;
@@ -446,26 +447,19 @@ impl TickSync {
 #[derive(Clone, Default)]
 pub(crate) struct PendingWaits(Arc<AtomicI64>);
 
-/// [`PendingWaits::enter`] が返す RAII ガード。スコープ終了（キャンセル・unwind を含む）で必ず `dec` する。
-#[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
-pub(crate) struct PendingWaitGuard(PendingWaits);
-
-impl Drop for PendingWaitGuard {
-    fn drop(&mut self) {
-        self.0 .0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 impl PendingWaits {
     pub(crate) fn new() -> Self {
         Self(Arc::new(AtomicI64::new(0)))
     }
 
-    /// `op_wait`（V8 版）の仮想分岐: 待機開始時にカウントを増やし、drop で確実に減らすガードを返す。
+    /// `op_wait`（V8 版）の仮想分岐: 待機開始時にカウントを増やし、スコープ終了（キャンセル・
+    /// unwind を含む）で必ず減らすガードを返す。
     #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
-    pub(crate) fn enter(&self) -> PendingWaitGuard {
+    pub(crate) fn enter(&self) -> DropGuard<Self, impl FnOnce(Self)> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        PendingWaitGuard(self.clone())
+        DropGuard::new(self.clone(), |waits| {
+            waits.0.fetch_sub(1, Ordering::SeqCst);
+        })
     }
 
     /// headless 側: 現在の in-flight 数を読む。

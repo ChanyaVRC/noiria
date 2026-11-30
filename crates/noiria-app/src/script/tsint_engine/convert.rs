@@ -4,16 +4,16 @@ use std::rc::Rc;
 
 use noiria_core::savedata::SlotInfo;
 use noiria_core::text::{
-    GlyphRect, LocateArgs, TextAlign, TextSegment, TextStyle, MAX_OUTLINE_WIDTH,
+    GlyphRect, LocateArgs, MAX_OUTLINE_WIDTH, TextAlign, TextSegment, TextStyle,
 };
 use tsint::value::Value;
-use tsint::vm::{number_to_js_string, to_number, to_string_basic, Vm};
+use tsint::vm::{Vm, number_to_js_string, to_number, to_string_basic};
 
 use crate::bridge::InputEvent;
 use crate::script::engine_state::{
     BlitClip, ImageLoadOpts, LayerProps, MoveArgs, PrintResult, TransArgs,
 };
-use crate::script::numconv::{to_coord, to_i32, to_time_ms, to_u32, to_u8};
+use crate::script::numconv::{to_coord, to_i32, to_time_ms, to_u8, to_u32};
 
 const UNDEF: &Value = &Value::Undefined;
 

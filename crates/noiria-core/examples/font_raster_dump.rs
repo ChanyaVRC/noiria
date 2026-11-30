@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use noiria_core::assets::save_png;
-use noiria_core::font::{rasterize, Font, GlyphMask};
+use noiria_core::font::{Font, GlyphMask, rasterize};
 use noiria_core::pixmap::Pixmap;
 
 const CANDIDATES: &[&str] = &[

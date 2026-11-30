@@ -1,7 +1,7 @@
 //! JPEG デコーダ（自作）。ベースライン DCT (SOF0)・ハフマン符号のみ対応。
 //! プログレッシブ (SOF2) や算術符号は非対応。出力は straight RGBA8。
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 
 pub struct DecodedJpeg {
     pub width: u32,

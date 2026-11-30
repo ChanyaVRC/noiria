@@ -14,11 +14,11 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::codec::video::VideoSource;
-use crate::pak::{OwnedPakEntryReader, Pak, CODEC_STORED};
+use crate::pak::{CODEC_STORED, OwnedPakEntryReader, Pak};
 use crate::pixmap::Pixmap;
 
 /// `GameDir::open_reader` が返すシーク可能なアセットリーダー。

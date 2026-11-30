@@ -27,7 +27,7 @@ fn range(rows: &[&Metrics], label: &str, f: impl Fn(&Metrics) -> f32) {
 }
 
 fn worst_presence(buf: &synth::Stereo) -> f32 {
-    use noiria_tools::analysis::{fft, hann_window, Complex};
+    use noiria_tools::analysis::{Complex, fft, hann_window};
     let mono: Vec<f32> = buf
         .l
         .iter()

@@ -1,11 +1,11 @@
 //! Vorbis I の 3 ヘッダ解析とパケット毎の音声デコード（仕様書 4 章）。
 
 use super::bitreader::BitReader;
-use super::codebook::{ilog, Codebook};
-use super::floor::{reject_floor0, Floor1};
-use super::mdct::{build_window, Imdct, ImdctScratch};
+use super::codebook::{Codebook, ilog};
+use super::floor::{Floor1, reject_floor0};
+use super::mdct::{Imdct, ImdctScratch, build_window};
 use super::residue::{ResidueScratch, ResidueSetup};
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 
 enum FloorConfig {
     Type1(Floor1),
@@ -739,11 +739,10 @@ mod tests {
 
     #[test]
     fn setup_with_out_of_range_floor_masterbook_is_rejected() {
-        assert!(VorbisStreamDecoder::new(
-            &id_header(),
-            &setup_header_with_master(Some(0), 1, 0, 0)
-        )
-        .is_ok());
+        assert!(
+            VorbisStreamDecoder::new(&id_header(), &setup_header_with_master(Some(0), 1, 0, 0))
+                .is_ok()
+        );
         assert_rejected_at_setup(
             setup_header_with_master(Some(200), 1, 0, 0),
             "floor masterbook",

@@ -3,7 +3,7 @@
 //! オフセットに VQ ベクトルを合成する。
 
 use super::bitreader::BitReader;
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 
 /// 仕様書 9.2.1 ilog(x): x の最上位ビット位置 (1-origin)。x<=0 は 0。
 pub fn ilog(x: i64) -> u32 {
@@ -438,7 +438,7 @@ mod tests {
     }
     // --- 外部入力の堅牢化（R1）: 宣言された寸法が VQ テーブル確保を暴走させない ---
 
-    use crate::test_support::{with_alloc_limit, LsbBits};
+    use crate::test_support::{LsbBits, with_alloc_limit};
 
     /// `entries` 個すべてが同じ符号長（完全木になる 2 の冪）の ordered コードブック + lookup。
     fn big_book(entries: u32, dims: u32, lookup_type: u32) -> Vec<u8> {

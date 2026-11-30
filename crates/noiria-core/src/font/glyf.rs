@@ -8,10 +8,10 @@
 
 use std::borrow::Cow;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
-use super::reader::Reader;
 use super::GlyfStorage;
+use super::reader::Reader;
 
 /// フォント単位座標系の点。
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -39,16 +39,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Receiver};
-use noiria_core::assets::{save_png, GameDir};
+use crossbeam_channel::{Receiver, unbounded};
+use noiria_core::assets::{GameDir, save_png};
 use noiria_core::audio::AudioShared;
 use noiria_core::pixmap::Pixmap;
 use noiria_core::scene::Scene;
 use tokio::sync::Notify;
 
 use crate::bridge::{InputEvent, SharedScene, UserEvent, WakeSink};
-use crate::script::engine_state::SharedOpLog;
 use crate::script::EngineCtx;
+use crate::script::engine_state::SharedOpLog;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Engine {
@@ -441,10 +441,10 @@ fn run_engine_steps(engine: Engine, ks_body: &str, setup: Setup, steps: &[Step])
     // ベストエフォートのセーブディレクトリ掃除: フラグメント実行は起動時の autosave 等で
     // 実際の %APPDATA%\Noiria\<一意なゲームID>\save へ書き込む（本番と同じ経路を通す設計の
     // 副作用）。ゲーム ID はテストごとに一意なので、放置するとゴミディレクトリが蓄積する。
-    if let Ok(save_dir) = noiria_core::savedata::save_dir(&id) {
-        if let Some(game_root) = save_dir.parent() {
-            let _ = std::fs::remove_dir_all(game_root);
-        }
+    if let Ok(save_dir) = noiria_core::savedata::save_dir(&id)
+        && let Some(game_root) = save_dir.parent()
+    {
+        let _ = std::fs::remove_dir_all(game_root);
     }
 
     let final_log = op_log.lock().unwrap().clone();
@@ -499,7 +499,8 @@ pub(crate) fn assert_log_not_contains(log: &[String], needle: &str) {
 pub(crate) fn assert_log_count(log: &[String], needle: &str, n: usize) {
     let count = log.iter().filter(|l| l.contains(needle)).count();
     assert_eq!(
-        count, n,
+        count,
+        n,
         "op_log 中 `{needle}` を含む行の件数が期待と異なります（期待 {n} 件、実際 {count} 件）。\nop_log ({} 件):\n{log:#?}",
         log.len()
     );
@@ -508,7 +509,8 @@ pub(crate) fn assert_log_count(log: &[String], needle: &str, n: usize) {
 /// V8/tsint の ops ログが完全一致することを確認する（懸案だった「V8/tsint ops 列自動比較」）。
 pub(crate) fn assert_logs_match(v8_log: &[String], tsint_log: &[String]) {
     assert_eq!(
-        v8_log, tsint_log,
+        v8_log,
+        tsint_log,
         "V8 と tsint の ops ログが一致しません。\nV8 ({} 件):\n{v8_log:#?}\ntsint ({} 件):\n{tsint_log:#?}",
         v8_log.len(),
         tsint_log.len()

@@ -4,7 +4,7 @@
 //! あるため、ここでの読み取りはすべて範囲外アクセス時に `Err` を返す
 //! （決して panic しない・添字アクセスも `usize` オーバーフローも起こさない）。
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 pub(crate) struct Reader<'a> {
     data: &'a [u8],

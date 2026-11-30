@@ -2,7 +2,7 @@
 //! 特殊キー集合 + Latin-1/Unicode keysym の印字文字へ変換する。IME 非対応
 //! （win32.rs の WM_CHAR 最小互換）。
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 pub(crate) struct Keymap {
     min_keycode: u8,

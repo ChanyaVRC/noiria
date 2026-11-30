@@ -5,8 +5,8 @@
 //! （配布版の既定エンジンは tsint）。
 
 use super::tag_harness::{
-    assert_log_contains, assert_log_count, assert_log_not_contains, printed, run_tsint_steps,
-    run_v8_steps, Setup, Step,
+    Setup, Step, assert_log_contains, assert_log_count, assert_log_not_contains, printed,
+    run_tsint_steps, run_v8_steps,
 };
 
 /// 両エンジンで同じ手順を実行し、それぞれのログに `check` を適用する（第 2 引数はエンジン名）。

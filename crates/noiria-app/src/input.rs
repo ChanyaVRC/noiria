@@ -194,28 +194,31 @@ mod tests {
         );
         // オートリピート 3 回（同時刻の Release+Press 対）
         for t in [1500u32, 1530, 1560] {
-            assert!(f
-                .feed(KeyEv::Release {
+            assert!(
+                f.feed(KeyEv::Release {
                     keycode: 37,
                     time: t
                 })
-                .is_empty());
+                .is_empty()
+            );
             assert!(f.has_pending());
-            assert!(f
-                .feed(KeyEv::Press {
+            assert!(
+                f.feed(KeyEv::Press {
                     keycode: 37,
                     time: t
                 })
-                .is_empty());
+                .is_empty()
+            );
             assert!(!f.has_pending());
         }
         // 本物のキーアップ（後続の対が来ないので flush で確定）
-        assert!(f
-            .feed(KeyEv::Release {
+        assert!(
+            f.feed(KeyEv::Release {
                 keycode: 37,
                 time: 2000
             })
-            .is_empty());
+            .is_empty()
+        );
         assert_eq!(f.flush(), Some(KeyAct::Up(37)));
         assert_eq!(f.flush(), None);
     }
@@ -223,12 +226,13 @@ mod tests {
     #[test]
     fn x11_release_then_different_key_press_is_not_a_repeat() {
         let mut f = RepeatFilter::default();
-        assert!(f
-            .feed(KeyEv::Release {
+        assert!(
+            f.feed(KeyEv::Release {
                 keycode: 37,
                 time: 100
             })
-            .is_empty());
+            .is_empty()
+        );
         assert_eq!(
             f.feed(KeyEv::Press {
                 keycode: 50,
@@ -241,12 +245,13 @@ mod tests {
     #[test]
     fn x11_release_then_same_key_press_at_different_time_is_a_real_tap() {
         let mut f = RepeatFilter::default();
-        assert!(f
-            .feed(KeyEv::Release {
+        assert!(
+            f.feed(KeyEv::Release {
                 keycode: 37,
                 time: 100
             })
-            .is_empty());
+            .is_empty()
+        );
         assert_eq!(
             f.feed(KeyEv::Press {
                 keycode: 37,
@@ -259,12 +264,13 @@ mod tests {
     #[test]
     fn x11_consecutive_releases_flush_the_earlier_one() {
         let mut f = RepeatFilter::default();
-        assert!(f
-            .feed(KeyEv::Release {
+        assert!(
+            f.feed(KeyEv::Release {
                 keycode: 37,
                 time: 100
             })
-            .is_empty());
+            .is_empty()
+        );
         assert_eq!(
             f.feed(KeyEv::Release {
                 keycode: 50,

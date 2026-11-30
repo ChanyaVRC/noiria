@@ -575,7 +575,22 @@ pub fn interleaved_to_stereo(sr: u32, channels: u16, interleaved: &[f32]) -> Ste
 pub fn print_table(rows: &[Metrics]) {
     println!(
         "{:<34} {:>7} {:>6} {:>7} {:>6} {:>6} {:>6} {:>6} {:>8} {:>7} {:>8} {:>7} {:>7} {:>9} {:>7} {:>7}",
-        "name", "secs", "peak", "rmsdB", "crest", "low%", "mid%", "high%", "cent_Hz", "cent±", "onset/s", "dyn±dB", "L/Rcor", "decaydB/s", "AMmed", "AMp90"
+        "name",
+        "secs",
+        "peak",
+        "rmsdB",
+        "crest",
+        "low%",
+        "mid%",
+        "high%",
+        "cent_Hz",
+        "cent±",
+        "onset/s",
+        "dyn±dB",
+        "L/Rcor",
+        "decaydB/s",
+        "AMmed",
+        "AMp90"
     );
     for r in rows {
         let decay_s = match r.decay_slope_db_per_s {

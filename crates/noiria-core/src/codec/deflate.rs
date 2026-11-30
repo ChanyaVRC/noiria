@@ -9,7 +9,7 @@
 //!   深さ制限下でも常に Kraft 不等式を等号で満たす（degenerate にならない）。
 //!   圧縮不能なブロックは stored にフォールバックする。
 
-use super::inflate::{adler32, CLEN_ORDER, DIST_BASE, DIST_EXTRA, LENGTH_BASE, LENGTH_EXTRA};
+use super::inflate::{CLEN_ORDER, DIST_BASE, DIST_EXTRA, LENGTH_BASE, LENGTH_EXTRA, adler32};
 
 const LENGTH_LUT: [u8; 259] = {
     let mut t = [0u8; 259];
@@ -245,20 +245,20 @@ fn lz77_encode(data: &[u8]) -> Vec<Token> {
                 if len1 < MAX_LAZY && pos + 1 + MIN_MATCH <= n {
                     let m2 = st.find_match(pos + 1);
                     st.insert(pos + 1);
-                    if let Some((len2, dist2)) = m2 {
-                        if len2 > len1 {
-                            // pos は文字として出し、pos+1 のより良い一致を採用する
-                            tokens.push(Token::Literal(data[pos]));
-                            tokens.push(Token::Match {
-                                len: len2 as u16,
-                                dist: dist2 as u16,
-                            });
-                            for p in (pos + 2)..(pos + 1 + len2) {
-                                st.insert(p);
-                            }
-                            pos = pos + 1 + len2;
-                            continue;
+                    if let Some((len2, dist2)) = m2
+                        && len2 > len1
+                    {
+                        // pos は文字として出し、pos+1 のより良い一致を採用する
+                        tokens.push(Token::Literal(data[pos]));
+                        tokens.push(Token::Match {
+                            len: len2 as u16,
+                            dist: dist2 as u16,
+                        });
+                        for p in (pos + 2)..(pos + 1 + len2) {
+                            st.insert(p);
                         }
+                        pos = pos + 1 + len2;
+                        continue;
                     }
                     // pos の一致を採用（pos+1 は既に挿入済み）
                     tokens.push(Token::Match {

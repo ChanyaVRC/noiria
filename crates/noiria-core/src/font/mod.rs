@@ -25,14 +25,14 @@ mod sfnt;
 mod tables;
 
 pub use glyf::{Contour, Outline, Point, Segment};
-pub use raster::{rasterize, size_q6, GlyphCache, GlyphMask};
+pub use raster::{GlyphCache, GlyphMask, rasterize, size_q6};
 
 use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 /// `glyf` テーブル本体の保持形態。システムフォントはファイルハンドルを保持して
 /// グリフ単位でオンデマンド読込し、10〜15 MiB の TTC 全体を RAM に常駐させない。

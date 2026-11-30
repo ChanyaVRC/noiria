@@ -9,8 +9,8 @@
 //! Linux は常に stderr + ログ。
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bridge::LockExt;
 
@@ -87,10 +87,10 @@ pub(crate) fn report(title: &str, message: &str) {
 
 #[cfg(windows)]
 fn message_box(title: &str, text: &str) {
-    use windows::core::HSTRING;
     use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
     };
+    use windows::core::HSTRING;
     // SAFETY: 所有者窓なし（`None`）のモーダルダイアログ。`HSTRING` は NUL 終端で、呼び出しの間生きている。
     unsafe {
         MessageBoxW(
@@ -126,12 +126,14 @@ mod tests {
 
     #[test]
     fn dialog_only_for_dist_windows_when_interactive() {
-        assert!(DialogPolicy {
-            headless: false,
-            dist_windows: true,
-            no_dialog_env: false
-        }
-        .should_show_dialog());
+        assert!(
+            DialogPolicy {
+                headless: false,
+                dist_windows: true,
+                no_dialog_env: false
+            }
+            .should_show_dialog()
+        );
         assert!(
             !DialogPolicy {
                 headless: true,

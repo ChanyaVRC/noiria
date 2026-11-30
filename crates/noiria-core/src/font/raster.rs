@@ -301,8 +301,8 @@ pub fn rasterize(outline: &Outline, scale: f32) -> GlyphMask {
         if poly.len() < 2 {
             continue;
         }
-        for w in poly.windows(2) {
-            add_edge(&mut edges, w[0], w[1]);
+        for &[from, to] in poly.array_windows() {
+            add_edge(&mut edges, from, to);
         }
         // 閉路は暗黙にクローズされる規約だが、数値誤差で始終点が僅かにずれる
         // 場合に備えて閉じるエッジを明示的に足しておく（一致していれば水平/縮退
@@ -439,10 +439,10 @@ impl GlyphCache {
         if let Some((_, t)) = self.map.get_mut(&key) {
             *t = tick;
         } else {
-            if self.map.len() >= self.capacity {
-                if let Some((&evict, _)) = self.map.iter().min_by_key(|(_, (_, t))| *t) {
-                    self.map.remove(&evict);
-                }
+            if self.map.len() >= self.capacity
+                && let Some((&evict, _)) = self.map.iter().min_by_key(|(_, (_, t))| *t)
+            {
+                self.map.remove(&evict);
             }
             self.map.insert(key, (make(), tick));
         }

@@ -189,11 +189,11 @@ fn best_candidate(block: &[i16]) -> Candidate {
     let mut best = Candidate::Verbatim;
 
     for order in 0..=max_fixed_order {
-        if let Some((cost, k)) = fixed_order_cost(block, order) {
-            if cost < best_cost {
-                best_cost = cost;
-                best = Candidate::Fixed { order, k };
-            }
+        if let Some((cost, k)) = fixed_order_cost(block, order)
+            && cost < best_cost
+        {
+            best_cost = cost;
+            best = Candidate::Fixed { order, k };
         }
     }
 
@@ -208,16 +208,16 @@ fn best_candidate(block: &[i16]) -> Candidate {
                     continue; // 数値的に不安定な係数（極端な入力）は候補から除外
                 }
                 let (shift, coeffs) = quantize_lpc_coeffs(coeffs_f64, LPC_PRECISION);
-                if let Some((cost, k)) = lpc_order_cost(block, order, &coeffs, shift) {
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best = Candidate::Lpc {
-                            order,
-                            shift,
-                            coeffs,
-                            k,
-                        };
-                    }
+                if let Some((cost, k)) = lpc_order_cost(block, order, &coeffs, shift)
+                    && cost < best_cost
+                {
+                    best_cost = cost;
+                    best = Candidate::Lpc {
+                        order,
+                        shift,
+                        coeffs,
+                        k,
+                    };
                 }
             }
         }
@@ -530,6 +530,7 @@ impl BitWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn build_wav(channels: u16, rate: u32, bits: u16, body: &[u8]) -> Vec<u8> {
         let block_align = channels * bits / 8;
@@ -667,11 +668,10 @@ mod tests {
                 (5000.0 * (0.017 * t).sin() + 3000.0 * (0.0031 * t).sin()) as i16
             })
             .collect();
-        match best_candidate(&block) {
-            Candidate::Lpc { order, .. } => {
-                assert!((1..=8).contains(&order), "LPC次数が範囲外: {order}");
-            }
-            other => panic!("高相関信号なのに LPC が選ばれなかった: {other:?}"),
-        }
+        assert_matches!(
+            best_candidate(&block),
+            Candidate::Lpc { order: 1..=8, .. },
+            "高相関信号なのに LPC が選ばれなかった（または次数が範囲外）"
+        );
     }
 }

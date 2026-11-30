@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossbeam_channel::Receiver;
 use noiria_core::assets::save_png;
-use noiria_core::compose::{compose_frame, ComposeBufs};
+use noiria_core::compose::{ComposeBufs, compose_frame};
 use noiria_core::pixmap::Pixmap;
 use std::sync::Arc;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::autotest_script::{Button, Runner, Step};
 use crate::bridge::{
@@ -147,14 +147,14 @@ fn advance_tick(p: &HeadlessParams) {
     // のドキュメント参照）。
     let pending = p.pending_waits.get();
     if pending > 0 {
-        let gen = p.tick_sync.request_for(pending);
+        let generation = p.tick_sync.request_for(pending);
         p.clock.advance(TICK);
-        wait_for_tick_drain(&p.tick_sync, gen);
+        wait_for_tick_drain(&p.tick_sync, generation);
     } else {
         p.clock.advance(TICK);
         if p.tick_barrier {
-            let gen = p.tick_sync.request();
-            wait_for_tick_drain(&p.tick_sync, gen);
+            let generation = p.tick_sync.request();
+            wait_for_tick_drain(&p.tick_sync, generation);
         }
     }
 }

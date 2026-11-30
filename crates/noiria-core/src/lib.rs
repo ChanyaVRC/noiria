@@ -41,3 +41,5 @@ pub mod transition;
 pub mod uiraster;
 #[cfg(windows)]
 pub mod wasapi_out;
+#[cfg(target_arch = "x86_64")]
+mod x86;

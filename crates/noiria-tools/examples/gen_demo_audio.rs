@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use noiria_tools::synth::{demo, Stereo};
+use noiria_tools::synth::{Stereo, demo};
 use noiria_tools::wavout::write_wav;
 
 fn stereo(path: &Path, b: &Stereo) -> Result<()> {

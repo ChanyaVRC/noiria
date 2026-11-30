@@ -12,24 +12,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use noiria_core::assets::{save_png, GameConfig, GameDir};
-use noiria_core::audio::{channel_index, AudioCmd, AudioShared, FadeThen};
-use noiria_core::compose::{compose_frame, ComposeBufs};
-use noiria_core::pixmap::{checked_dims, Pixmap, ScrollDir};
+use noiria_core::assets::{GameConfig, GameDir, save_png};
+use noiria_core::audio::{AudioCmd, AudioShared, FadeThen, channel_index};
+use noiria_core::compose::{ComposeBufs, compose_frame};
+use noiria_core::pixmap::{Pixmap, ScrollDir, checked_dims};
 use noiria_core::savedata::{self, SlotInfo};
 use noiria_core::scene::{
-    natural_spline_segments, CropTween, Layer, LayerKind, Page, Scene, TextContent, TextReveal,
-    Tween, Waypoint,
+    CropTween, Layer, LayerKind, Page, Scene, TextContent, TextReveal, Tween, Waypoint,
+    natural_spline_segments,
 };
-use noiria_core::text::{GlyphRect, TextSegment, TextStyle, MAX_OUTLINE_WIDTH};
+use noiria_core::text::{GlyphRect, MAX_OUTLINE_WIDTH, TextSegment, TextStyle};
 use noiria_core::transition::{TransMethod, Transition};
 use tokio::sync::Notify;
 
 use crate::bridge::{InputSync, LockExt, PendingWaits, SharedScene, TickSync, UserEvent, WakeSink};
 use crate::clock::Clock;
 use crate::script::ui_cache::{
-    load_image_cached, load_image_checked, load_rule_cached, load_scaled_cached, load_thumb_cached,
-    panel_key, Prefetcher, UiCaches,
+    Prefetcher, UiCaches, load_image_cached, load_image_checked, load_rule_cached,
+    load_scaled_cached, load_thumb_cached, panel_key,
 };
 
 /// エンジン非依存のエラー型。V8 側は `JsErrorBox::generic`、tsint 側は
@@ -778,12 +778,12 @@ impl EngineState {
         // 実ファイル I/O はここで行い、
         // ロード済みの Pixmap を TextEngine の画像キャッシュへ渡す。
         for seg in segments {
-            if let Some(path) = &seg.inline_image {
-                if !self.texts.engine.has_image(path) {
-                    match load_image_checked(&self.game_dir, path) {
-                        Ok(pixmap) => self.texts.engine.cache_image(path.clone(), pixmap),
-                        Err(e) => log::warn!("[graph] 画像の読み込みに失敗しました: {path}: {e:#}"),
-                    }
+            if let Some(path) = &seg.inline_image
+                && !self.texts.engine.has_image(path)
+            {
+                match load_image_checked(&self.game_dir, path) {
+                    Ok(pixmap) => self.texts.engine.cache_image(path.clone(), pixmap),
+                    Err(e) => log::warn!("[graph] 画像の読み込みに失敗しました: {path}: {e:#}"),
                 }
             }
         }

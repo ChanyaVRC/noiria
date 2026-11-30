@@ -44,7 +44,7 @@ fn boundary_discontinuity(ch: &[f32]) -> f32 {
     let mut seam: Vec<f32> = Vec::with_capacity(w * 2);
     seam.extend_from_slice(&ch[n - w..]);
     seam.extend_from_slice(&ch[..w]);
-    let diffs: Vec<f32> = seam.windows(2).map(|p| (p[1] - p[0]).abs()).collect();
+    let diffs: Vec<f32> = seam.array_windows().map(|[a, b]| (b - a).abs()).collect();
     diffs.iter().sum::<f32>() / diffs.len() as f32
 }
 
@@ -216,10 +216,12 @@ fn count_transient_onsets(buf: &Stereo, jump_db: f32) -> usize {
         let t = (w * wn) as f32 / sr;
         let db = synth::dbfs(rms(&hp[w * wn..w * wn + wn]));
         let guard = t < TRANSIENT_EDGE_GUARD_SECS || t > total_secs - TRANSIENT_EDGE_GUARD_SECS;
-        if let Some(p) = prev {
-            if !guard && db - p >= jump_db && db >= overall_hp_db {
-                onsets += 1;
-            }
+        if let Some(p) = prev
+            && !guard
+            && db - p >= jump_db
+            && db >= overall_hp_db
+        {
+            onsets += 1;
         }
         prev = Some(db);
     }
@@ -373,7 +375,10 @@ fn seg_index_at(spec: &SongSpec, beat: f32) -> usize {
 }
 
 fn intervals(spec: &SongSpec) -> Vec<i32> {
-    spec.melody.windows(2).map(|w| w[1].1 - w[0].1).collect()
+    spec.melody
+        .array_windows()
+        .map(|[a, b]| b.1 - a.1)
+        .collect()
 }
 
 /// 旋律は中音域（C4〜E5）で、順次/3 度進行が中心、跳躍は 5 度まで。
@@ -522,9 +527,9 @@ fn low_register_and_voice_leading() {
             all.extend(demo::arp_tones(sp, &vs, ci));
             all.sort_unstable();
             all.dedup();
-            for w in all.windows(2) {
-                if w[1] <= -12 {
-                    assert!(w[1] - w[0] >= 5, "{}: seg{ci} 低域が密集 {:?}", s.name, all);
+            for &[lo, hi] in all.array_windows() {
+                if hi <= -12 {
+                    assert!(hi - lo >= 5, "{}: seg{ci} 低域が密集 {:?}", s.name, all);
                 }
             }
             assert!(
@@ -626,9 +631,9 @@ fn melody_phrases_breathe_and_peak_once() {
             let (a, b) = (k as f32 * pb, (k + 1) as f32 * pb);
             let notes: Vec<_> = sp.melody.iter().filter(|n| n.0 >= a && n.0 < b).collect();
             let mut gap = notes.first().map(|n| n.0 - a).unwrap_or(0.0);
-            for w in sp.melody.windows(2) {
-                if w[1].0 >= a && w[1].0 < b + 1.0 {
-                    gap = gap.max(w[1].0 - (w[0].0 + w[0].2));
+            for [prev, next] in sp.melody.array_windows() {
+                if next.0 >= a && next.0 < b + 1.0 {
+                    gap = gap.max(next.0 - (prev.0 + prev.2));
                 }
             }
             assert!(
@@ -769,12 +774,12 @@ fn assert_se_edges_smooth(name: &str, s: &[f32]) {
     assert!(first < 1e-3, "{name}: 先頭サンプルが非ゼロ ({first})");
     assert!(last < 1e-3, "{name}: 末尾サンプルが非ゼロ ({last})");
     let head = s[..32]
-        .windows(2)
-        .map(|p| (p[1] - p[0]).abs())
+        .array_windows()
+        .map(|[a, b]| (b - a).abs())
         .fold(0f32, f32::max);
     let tail = s[s.len() - 32..]
-        .windows(2)
-        .map(|p| (p[1] - p[0]).abs())
+        .array_windows()
+        .map(|[a, b]| (b - a).abs())
         .fold(0f32, f32::max);
     assert!(head < 0.02, "{name}: 先頭にクリック ({head})");
     assert!(tail < 0.02, "{name}: 末尾にクリック ({tail})");

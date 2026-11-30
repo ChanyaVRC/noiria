@@ -1083,7 +1083,7 @@ mod tests {
 #[cfg(test)]
 mod crop_tests {
     use super::*;
-    use crate::compose::{compose_frame, ComposeBufs};
+    use crate::compose::{ComposeBufs, compose_frame};
     use std::sync::Arc;
 
     fn white(w: u32, h: u32) -> Arc<Pixmap> {

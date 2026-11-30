@@ -11,13 +11,13 @@ use std::sync::atomic::AtomicU64;
 use std::thread::JoinHandle;
 
 use noiria_core::assets::GameDir;
-use tsint::module::{ModuleHost, ModuleOutcome};
 use tsint::Interpreter;
+use tsint::module::{ModuleHost, ModuleOutcome};
 
 use crate::bridge::UserEvent;
+use crate::script::EngineCtx;
 use crate::script::engine_state::EngineState;
 use crate::script::runtime_modules::RUNTIME_MODULES;
-use crate::script::EngineCtx;
 
 mod convert;
 mod event_loop;
@@ -26,7 +26,7 @@ mod ops;
 mod tests;
 
 use convert::debug_value;
-use event_loop::{drive, Intake, PendingOps};
+use event_loop::{Intake, PendingOps, drive};
 use ops::install_ops;
 
 // ModuleHost: `noiria:` は埋め込み TS ライブラリ（V8 版と同じテーブルを共用）、

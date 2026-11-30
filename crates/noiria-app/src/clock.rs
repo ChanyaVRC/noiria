@@ -26,8 +26,8 @@
 //! 起こされた後に読む `now()`（＝ `nanos` の値）で行うので、`tx` 自体は「起こす」
 //! 役目だけを持ち、時刻の正のソースは引き続き `nanos` 一本のまま。
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;

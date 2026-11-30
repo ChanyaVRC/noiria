@@ -26,12 +26,14 @@ fn resize_area_averages_and_preserves_flat_color() {
     flat.fill([10, 20, 30, 255]);
     let small = flat.resize_area(240, 135);
     assert_eq!((small.width, small.height), (240, 135));
-    assert!(small
-        .data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .all(|p| *p == [10, 20, 30, 255]));
+    assert!(
+        small
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [10, 20, 30, 255])
+    );
 
     // 左半分が黒・右半分が白の 4x1 を 2x1 へ: 各画素は元の 2 画素の平均。
     let mut p = Pixmap::new(4, 1);
@@ -462,21 +464,21 @@ fn from_rgba_straight_simd_matches_scalar() {
             if is_x86_feature_detected!("avx2") {
                 let mut got_avx2 = vec![0u8; rgba.len()];
                 // SAFETY: AVX2 was checked above.
-                unsafe {
-                    simd::premultiply_rgba_avx2_raw(
-                        rgba.as_ptr(),
-                        got_avx2.as_mut_ptr(),
-                        rgba.len(),
-                    );
-                }
+                unsafe { simd::premultiply_rgba_avx2(&rgba, &mut got_avx2) };
                 assert_eq!(got_avx2, want, "avx2 premul pixels={pixels}");
+                let mut in_place = rgba.clone();
+                // SAFETY: AVX2 was checked above.
+                unsafe { simd::premultiply_rgba_in_place_avx2(&mut in_place) };
+                assert_eq!(in_place, want, "avx2 in-place premul pixels={pixels}");
             }
             let mut got_sse2 = vec![0u8; rgba.len()];
             // SAFETY: SSE2 is guaranteed on x86_64.
-            unsafe {
-                simd::premultiply_rgba_sse2_raw(rgba.as_ptr(), got_sse2.as_mut_ptr(), rgba.len());
-            }
+            unsafe { simd::premultiply_rgba_sse2(&rgba, &mut got_sse2) };
             assert_eq!(got_sse2, want, "sse2 premul pixels={pixels}");
+            let mut in_place = rgba.clone();
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            unsafe { simd::premultiply_rgba_in_place_sse2(&mut in_place) };
+            assert_eq!(in_place, want, "sse2 in-place premul pixels={pixels}");
         }
     }
 }

@@ -45,8 +45,8 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 use noiria_core::assets::{GameConfig, GameDir};
 use noiria_core::audio::{AudioCmd, AudioShared};
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::bridge::{InputEvent, InputSync, PendingWaits, SharedScene, TickSync, WakeSink};
 use crate::clock::Clock;
@@ -63,7 +63,7 @@ use std::thread::JoinHandle;
 #[cfg(feature = "engine-v8")]
 use anyhow::Context;
 #[cfg(feature = "engine-v8")]
-use deno_core::{extension, JsRuntime, PollEventLoopOptions, RuntimeOptions};
+use deno_core::{JsRuntime, PollEventLoopOptions, RuntimeOptions, extension};
 
 #[cfg(feature = "engine-v8")]
 use crate::bridge::UserEvent;
@@ -339,6 +339,7 @@ async fn run_script(ctx: EngineCtx) -> anyhow::Result<()> {
 mod js_tests {
     use super::*;
     use deno_core::ModuleSpecifier;
+    use std::assert_matches;
 
     /// V8 + ModuleLoader だけでエンジン組み込み TS を実行するヘルパ。
     /// アサーションは JS 側で throw し、失敗はモジュール評価エラーとして検出する。
@@ -1226,14 +1227,12 @@ ops.op_quit();
             "スクリプトスレッドが終了しませんでした",
         );
         handle.join().unwrap();
-        assert!(
-            matches!(
-                user_rx
-                    .try_iter()
-                    .filter(|event| matches!(event, &UserEvent::Quit))
-                    .count(),
-                1..=2
-            ),
+        assert_matches!(
+            user_rx
+                .try_iter()
+                .filter(|event| matches!(event, &UserEvent::Quit))
+                .count(),
+            1..=2,
             "Quit が通知されませんでした"
         );
 

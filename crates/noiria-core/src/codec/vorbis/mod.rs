@@ -18,4 +18,4 @@ mod residue;
 
 mod decoder;
 
-pub use decoder::{decode, decode_packets, DecodedVorbis, VorbisStreamDecoder};
+pub use decoder::{DecodedVorbis, VorbisStreamDecoder, decode, decode_packets};

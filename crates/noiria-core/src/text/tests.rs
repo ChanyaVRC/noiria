@@ -1,4 +1,5 @@
 use super::*;
+use std::assert_matches;
 
 fn engine() -> TextEngine {
     TextEngine::new()
@@ -551,8 +552,9 @@ fn bundled_font_beats_system_font_for_explicit_non_matching_family() {
             ..Default::default()
         };
         let key = e.resolve_base(&style.font_family).unwrap();
-        assert!(
-            matches!(key.source, FontSource::Bytes(_)),
+        assert_matches!(
+            key.source,
+            FontSource::Bytes(_),
             "{family} 指定で同梱フォントが選ばれていない"
         );
     }

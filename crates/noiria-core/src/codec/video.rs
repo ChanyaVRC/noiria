@@ -9,7 +9,7 @@
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::jpeg;
 
@@ -131,33 +131,26 @@ pub fn open_video_file(path: &Path) -> Result<Box<dyn VideoSource>> {
         }
         drop(f);
         // IVF だが VP9 以外 (VP80 等) は自作デコーダの対象外。
-        #[cfg(windows)]
-        {
-            return Ok(Box::new(MfVideo::open(path)?));
-        }
-        #[cfg(not(windows))]
-        {
-            bail!(
+        cfg_select! {
+            windows => return Ok(Box::new(MfVideo::open(path)?)),
+            _ => bail!(
                 "VP9 (FourCC=VP90) 以外の IVF は Windows 以外では未対応です: FourCC={:?}",
                 &head[8..12]
-            );
+            ),
         }
     }
 
     drop(f);
-    #[cfg(windows)]
-    {
+    cfg_select! {
         // MP4 (ftyp) / MPEG-1 (000001 スタートコード) / WMV (ASF) 等は
         // すべて Media Foundation の URL オープンに委ねる（コンテナ判定は MF 側が行う）。
-        Ok(Box::new(MfVideo::open(path)?))
-    }
-
-    #[cfg(not(windows))]
-    {
-        if &head[4..8] == b"ftyp" {
-            bail!("MP4 (H.264/H.265) は Windows 以外では未対応です（ロードマップ参照）");
+        windows => Ok(Box::new(MfVideo::open(path)?)),
+        _ => {
+            if &head[4..8] == b"ftyp" {
+                bail!("MP4 (H.264/H.265) は Windows 以外では未対応です（ロードマップ参照）");
+            }
+            bail!("不明な動画形式です（対応: AVI/MJPEG, IVF/VP9。MP4 等は Windows のみ）");
         }
-        bail!("不明な動画形式です（対応: AVI/MJPEG, IVF/VP9。MP4 等は Windows のみ）");
     }
 }
 

@@ -20,52 +20,52 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use noiria_core::compose::{compose_frame, ComposeBufs};
+use noiria_core::compose::{ComposeBufs, compose_frame};
 use noiria_core::pixmap::Pixmap;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedSender;
 
-use windows::core::HSTRING;
 use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EndPaint,
-    GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, PatBlt, ReleaseDC,
-    ScreenToClient, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchDIBits, BITMAPINFO,
-    BITMAPINFOHEADER, BLACKNESS, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HDC, HMONITOR,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
+    BITMAPINFO, BITMAPINFOHEADER, BLACKNESS, BeginPaint, COLORONCOLOR, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GetDC, GetMonitorInfoW,
+    HALFTONE, HDC, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, PatBlt, ReleaseDC, SRCCOPY, ScreenToClient,
+    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
+    GetDpiForWindow, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11,
-    VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_NEXT,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3,
+    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_NEXT,
     VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement,
-    KillTimer, LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, GWL_STYLE, HICON,
-    HWND_TOP, IDC_ARROW, IMAGE_FLAGS, MINMAXINFO, MSG, PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    CREATESTRUCTW, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos,
+    GetWindowLongPtrW, GetWindowPlacement, HICON, HWND_TOP, IDC_ARROW, IMAGE_FLAGS, KillTimer,
+    LoadCursorW, MINMAXINFO, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
     WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
+use windows::core::HSTRING;
 
-use crate::bridge::{frame_wait, lock_scene, needs_redraw, InputEvent, SharedScene, UserEvent};
+use crate::bridge::{InputEvent, SharedScene, UserEvent, frame_wait, lock_scene, needs_redraw};
 use crate::icon::AppIcon;
 use crate::input::{self, CloseGate, KeyTracker};
 use crate::viewport::{self, ScaleCache, Viewport};
@@ -585,35 +585,35 @@ fn wndproc_impl(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             default()
         }
         WM_SIZE => {
-            if let Some(shared) = shared_in_wndproc(hwnd) {
-                if wparam.0 as u32 != SIZE_MINIMIZED {
-                    let raw = lparam.0 as u32;
-                    let w = (raw & 0xFFFF).max(1);
-                    let h = ((raw >> 16) & 0xFFFF).max(1);
-                    shared.client_size.set((w, h));
-                    // SAFETY: 全域無効化の要求だけ（ポインタ引数なし）。
-                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
-                }
+            if let Some(shared) = shared_in_wndproc(hwnd)
+                && wparam.0 as u32 != SIZE_MINIMIZED
+            {
+                let raw = lparam.0 as u32;
+                let w = (raw & 0xFFFF).max(1);
+                let h = ((raw >> 16) & 0xFFFF).max(1);
+                shared.client_size.set((w, h));
+                // SAFETY: 全域無効化の要求だけ（ポインタ引数なし）。
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             }
             LRESULT(0)
         }
         WM_DPICHANGED => {
             // 移動先モニタの DPI に合わせた推奨矩形へ。フルスクリーン中は何もしない。
-            if let Some(shared) = shared_in_wndproc(hwnd) {
-                if !shared.fullscreen.get() {
-                    // SAFETY: `WM_DPICHANGED` の lParam は推奨矩形 `RECT` へのポインタ（OS が保証。処理の間有効）。
-                    unsafe {
-                        let rc = &*(lparam.0 as *const RECT);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            rc.left,
-                            rc.top,
-                            rc.right - rc.left,
-                            rc.bottom - rc.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
+            if let Some(shared) = shared_in_wndproc(hwnd)
+                && !shared.fullscreen.get()
+            {
+                // SAFETY: `WM_DPICHANGED` の lParam は推奨矩形 `RECT` へのポインタ（OS が保証。処理の間有効）。
+                unsafe {
+                    let rc = &*(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        rc.left,
+                        rc.top,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
                 }
             }
             LRESULT(0)
@@ -708,24 +708,22 @@ fn wndproc_impl(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
                     if !repeat {
                         toggle_fullscreen(hwnd, shared);
                     }
-                } else if !repeat {
-                    if let Some(k) = vk_to_key(vk) {
-                        if input::is_keyup_tracked(k) {
-                            shared.keys.borrow_mut().press(k);
-                        }
-                        shared.send_key(k.to_string());
+                } else if !repeat && let Some(k) = vk_to_key(vk) {
+                    if input::is_keyup_tracked(k) {
+                        shared.keys.borrow_mut().press(k);
                     }
+                    shared.send_key(k.to_string());
                 }
             }
             LRESULT(0)
         }
         WM_KEYUP | WM_SYSKEYUP => {
-            if let Some(shared) = shared_in_wndproc(hwnd) {
-                if let Some(k) = vk_to_key(VIRTUAL_KEY(wparam.0 as u16)) {
-                    if input::is_keyup_tracked(k) && shared.keys.borrow_mut().release(k) {
-                        shared.send_keyup(k.to_string());
-                    }
-                }
+            if let Some(shared) = shared_in_wndproc(hwnd)
+                && let Some(k) = vk_to_key(VIRTUAL_KEY(wparam.0 as u16))
+                && input::is_keyup_tracked(k)
+                && shared.keys.borrow_mut().release(k)
+            {
+                shared.send_keyup(k.to_string());
             }
             if msg == WM_SYSKEYUP {
                 default()
@@ -736,10 +734,10 @@ fn wndproc_impl(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         WM_SYSKEYDOWN => {
             // Alt+Enter でフルスクリーン切替。Alt+F4 等その他は既定処理へ。
             if wparam.0 as u16 == VK_RETURN.0 {
-                if let Some(shared) = shared_in_wndproc(hwnd) {
-                    if !is_autorepeat(lparam.0) {
-                        toggle_fullscreen(hwnd, shared);
-                    }
+                if let Some(shared) = shared_in_wndproc(hwnd)
+                    && !is_autorepeat(lparam.0)
+                {
+                    toggle_fullscreen(hwnd, shared);
                 }
                 return LRESULT(0);
             }
@@ -763,13 +761,13 @@ fn wndproc_impl(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             default()
         }
         WM_CHAR => {
-            if let Some(shared) = shared_in_wndproc(hwnd) {
-                if let Some(c) = char::from_u32(wparam.0 as u32) {
-                    // 制御文字とスペースは WM_KEYDOWN 側 (Enter/Escape/Control/" ") と
-                    // 重複するのでここでは送らない。オートリピートも送らない。
-                    if !c.is_control() && c != ' ' && !is_autorepeat(lparam.0) {
-                        shared.send_key(c.to_string());
-                    }
+            if let Some(shared) = shared_in_wndproc(hwnd)
+                && let Some(c) = char::from_u32(wparam.0 as u32)
+            {
+                // 制御文字とスペースは WM_KEYDOWN 側 (Enter/Escape/Control/" ") と
+                // 重複するのでここでは送らない。オートリピートも送らない。
+                if !c.is_control() && c != ' ' && !is_autorepeat(lparam.0) {
+                    shared.send_key(c.to_string());
                 }
             }
             LRESULT(0)
@@ -1000,7 +998,7 @@ fn set_window_icon(hwnd: HWND, icon: &AppIcon) -> Vec<HICON> {
 // SAFETY: winmm の `timeBeginPeriod`/`timeEndPeriod`（`UINT` を 1 つ取り `MMRESULT` を返す C 関数、ポインタ引数なし）の
 // 宣言。`windows` クレートに無いので OS 境界として直に宣言する。
 #[link(name = "winmm")]
-extern "system" {
+unsafe extern "system" {
     fn timeBeginPeriod(period: u32) -> u32;
     fn timeEndPeriod(period: u32) -> u32;
 }
@@ -1280,7 +1278,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, WINDOW_STYLE};
 
     use crate::bridge::UserEvent;

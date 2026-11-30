@@ -167,11 +167,11 @@ fn legacy_encode_block(writer: &mut LegacyBitWriter, block: &[i16]) {
     let mut best_cost = 2 + 16 * block.len() as u64;
     let mut best = LegacyCandidate::Verbatim;
     for order in 0..=max_order {
-        if let Some((cost, k)) = legacy_fixed_order_cost(block, order) {
-            if cost < best_cost {
-                best_cost = cost;
-                best = LegacyCandidate::Fixed { order, k };
-            }
+        if let Some((cost, k)) = legacy_fixed_order_cost(block, order)
+            && cost < best_cost
+        {
+            best_cost = cost;
+            best = LegacyCandidate::Fixed { order, k };
         }
     }
     match best {

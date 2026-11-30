@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ImageEncoder, Rgba, RgbaImage};
-use noiria_tools::demo::chara::{render_sprites_styled, Expr, Style, Who};
+use noiria_tools::demo::chara::{Expr, Style, Who, render_sprites_styled};
 use noiria_tools::demo::{bg, cg, preview};
 use noiria_tools::synth;
 use noiria_tools::wavout;

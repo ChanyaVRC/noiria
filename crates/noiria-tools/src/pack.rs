@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use noiria_core::pak::{self, PackReport};
 
 /// 既定で pak から外すゴミ（ドットファイル/ドットディレクトリは名前の先頭が `.` で判定）。
@@ -406,7 +406,7 @@ fn read_project_config(game_dir: &Path, read_excludes: bool) -> Result<ProjectCo
             return Err(e.context(format!(
                 "game.json の pack 設定が不正です: {}",
                 path.display()
-            )))
+            )));
         }
         Err(_) => {}
     }
@@ -516,10 +516,10 @@ impl Matcher {
         if self.skip.iter().any(|s| s == path) {
             return Some((ExcludeSource::Output, String::new()));
         }
-        if self.default_excludes {
-            if let Some(rule) = default_exclude_rule(name) {
-                return Some((ExcludeSource::Default, rule));
-            }
+        if self.default_excludes
+            && let Some(rule) = default_exclude_rule(name)
+        {
+            return Some((ExcludeSource::Default, rule));
         }
         self.patterns.iter().find_map(|(pat, source, original)| {
             let hit = if pat.contains('/') {

@@ -38,7 +38,7 @@ fn boundary_discontinuity(ch: &[f32]) -> f32 {
     let mut seam: Vec<f32> = Vec::with_capacity(w * 2);
     seam.extend_from_slice(&ch[n - w..]);
     seam.extend_from_slice(&ch[..w]);
-    let diffs: Vec<f32> = seam.windows(2).map(|p| (p[1] - p[0]).abs()).collect();
+    let diffs: Vec<f32> = seam.array_windows().map(|[a, b]| (b - a).abs()).collect();
     diffs.iter().sum::<f32>() / diffs.len() as f32
 }
 
@@ -319,10 +319,12 @@ fn count_transient_onsets(buf: &Stereo) -> usize {
         let win_db = synth::dbfs(rms(&hp[s..e]));
         let in_edge_guard =
             t_secs < TRANSIENT_EDGE_GUARD_SECS || t_secs > total_secs - TRANSIENT_EDGE_GUARD_SECS;
-        if let Some(p) = prev_db {
-            if !in_edge_guard && win_db - p >= TRANSIENT_JUMP_DB && win_db >= overall_hp_db {
-                onsets += 1;
-            }
+        if let Some(p) = prev_db
+            && !in_edge_guard
+            && win_db - p >= TRANSIENT_JUMP_DB
+            && win_db >= overall_hp_db
+        {
+            onsets += 1;
         }
         prev_db = Some(win_db);
     }

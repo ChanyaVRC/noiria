@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use super::tables;
-use super::{sfnt, Font};
+use super::{Font, sfnt};
 
 /// 再帰走査の深さ上限（シンボリックリンクのループ対策を兼ねる）。
 const MAX_SCAN_DEPTH: u32 = 6;
@@ -270,12 +270,12 @@ impl FontRegistry {
                 source: FontSource::Path(path.to_path_buf()),
                 index: index as u32,
             };
-            if let Some((name_off, name_len)) = req_loc(b"name") {
-                if name_len <= 16 << 20 {
-                    name_buf.resize(name_len as usize, 0);
-                    if read_exact_at(&mut file, name_off, &mut name_buf).is_ok() {
-                        self.register_name_table(&name_buf, &key);
-                    }
+            if let Some((name_off, name_len)) = req_loc(b"name")
+                && name_len <= 16 << 20
+            {
+                name_buf.resize(name_len as usize, 0);
+                if read_exact_at(&mut file, name_off, &mut name_buf).is_ok() {
+                    self.register_name_table(&name_buf, &key);
                 }
             }
             self.all.push(key);
@@ -283,10 +283,10 @@ impl FontRegistry {
     }
 
     fn register_name_table(&mut self, name_bytes: &[u8], key: &FontKey) {
-        if let Some(primary) = tables::parse_family_name(name_bytes) {
-            if !primary.is_empty() {
-                self.register(&primary, key.clone());
-            }
+        if let Some(primary) = tables::parse_family_name(name_bytes)
+            && !primary.is_empty()
+        {
+            self.register(&primary, key.clone());
         }
         for (_, _, alt_family) in tables::parse_family_names(name_bytes) {
             if !alt_family.is_empty() {
@@ -497,6 +497,7 @@ pub fn global() -> &'static FontRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn probe_font_count_detects_ttc_header() {
@@ -619,7 +620,7 @@ mod tests {
         let key = reg
             .resolve("Game Local Font")
             .expect("ゲームフォントが解決できない");
-        assert!(matches!(key.source, FontSource::Bytes(_)));
+        assert_matches!(key.source, FontSource::Bytes(_));
         assert_eq!(reg.any(), Some(key));
     }
 

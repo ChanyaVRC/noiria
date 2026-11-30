@@ -10,8 +10,8 @@
 //! - セーブ一覧のカード 0 は (72,164) 起点の 360x262（中心 (252,295)）
 
 use super::tag_harness::{
-    assert_log_contains, assert_log_count, assert_log_not_contains, printed, run_tsint_steps,
-    run_v8_steps, Setup, Step,
+    Setup, Step, assert_log_contains, assert_log_count, assert_log_not_contains, printed,
+    run_tsint_steps, run_v8_steps,
 };
 
 fn on_both(frag: &str, setup: Setup, steps: &[Step], check: fn(&[String], &str)) {
@@ -161,8 +161,7 @@ fn b3_modern_message_window_is_a_full_width_band_panel() {
     );
 }
 
-const CHOICE_BODY: &str =
-    "ASK[r]\n[link target=*a]\u{3000}▶ 左のえらび[endlink][r]\n[link target=*b]\u{3000}▶ 右のえらび[endlink]\n[s]\n*a\nGOT_A[l]\n[jump target=*z]\n*b\nGOT_B[l]\n*z";
+const CHOICE_BODY: &str = "ASK[r]\n[link target=*a]\u{3000}▶ 左のえらび[endlink][r]\n[link target=*b]\u{3000}▶ 右のえらび[endlink]\n[s]\n*a\nGOT_A[l]\n[jump target=*z]\n*b\nGOT_B[l]\n*z";
 
 /// choices.style = "buttons"（modern 既定）: `[link]` の文字は窓に見せず（透明色で印字）、画面中央のボタンの
 /// クリックで選べる。2 択のボタン中心は y=282 / 362。
