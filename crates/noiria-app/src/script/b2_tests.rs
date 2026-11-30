@@ -10,8 +10,8 @@
 //! - フッタ: 1 つ目 (150,670)、2 つ目 (370,670)
 
 use super::tag_harness::{
-    assert_log_contains, assert_log_count, assert_log_not_contains, printed, run_tsint_steps,
-    run_v8_steps, Setup, Step,
+    Setup, Step, assert_log_contains, assert_log_count, assert_log_not_contains, printed,
+    run_tsint_steps, run_v8_steps,
 };
 
 fn on_both(frag: &str, setup: Setup, steps: &[Step], check: fn(&[String], &str)) {

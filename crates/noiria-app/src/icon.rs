@@ -43,7 +43,7 @@ impl AppIcon {
                         src_w: w,
                         src_h: h,
                         src_rgba: rgba,
-                    }
+                    };
                 }
                 Err(e) => {
                     log::warn!("icon.png のデコードに失敗しました。既定アイコンを使います: {e}")
@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]), 40); // biSize
         assert_eq!(i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]), 2); // biWidth
         assert_eq!(i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]), 4); // biHeight = 2*2
-                                                                               // XOR 先頭ピクセルは bottom-up の最終行 (70,80,90,0) が BGRA で入る。
+        // XOR 先頭ピクセルは bottom-up の最終行 (70,80,90,0) が BGRA で入る。
         assert_eq!(&dib[40..44], &[90, 80, 70, 0]);
     }
 }

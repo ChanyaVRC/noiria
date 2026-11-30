@@ -2,7 +2,7 @@
 //! format 4 (BMP, セグメント方式) と format 12 (全域, 連続グループ方式) に対応。
 //! それ以外の format のサブテーブルは無視する（未対応）。
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 use super::reader::Reader;
 

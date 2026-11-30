@@ -3,8 +3,8 @@
 //! 遭遇した場合は明示エラーとする（仕様書 6章にも "generally unused" である旨の記載あり）。
 
 use super::bitreader::BitReader;
-use super::codebook::{ilog, Codebook};
-use anyhow::{bail, ensure, Result};
+use super::codebook::{Codebook, ilog};
+use anyhow::{Result, bail, ensure};
 
 /// 仕様書 10.1 floor1_inverse_dB_table (256 要素の静的テーブル)。
 /// 値は Xiph の Vorbis I 仕様書 (https://xiph.org/vorbis/doc/Vorbis_I_spec.html) 10.1 節から
@@ -313,11 +313,7 @@ fn render_point(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
     let ady = dy.abs();
     let err = ady * (x - x0);
     let off = err / adx;
-    if dy < 0 {
-        y0 - off
-    } else {
-        y0 + off
-    }
+    if dy < 0 { y0 - off } else { y0 + off }
 }
 
 /// 仕様書 9.2.7 render_line。v[x0..=x1] を書き込む。
@@ -422,8 +418,8 @@ impl Floor1 {
         {
             let mut sorted = x_list.clone();
             sorted.sort_unstable();
-            for w in sorted.windows(2) {
-                ensure!(w[0] != w[1], "floor1_X_list に重複した値があります");
+            for [a, b] in sorted.array_windows() {
+                ensure!(a != b, "floor1_X_list に重複した値があります");
             }
         }
 
@@ -583,8 +579,8 @@ mod tests {
     #[allow(clippy::assertions_on_constants)]
     fn table_has_256_entries_and_is_monotonic() {
         assert_eq!(FLOOR1_INVERSE_DB_TABLE.len(), 256);
-        for w in FLOOR1_INVERSE_DB_TABLE.windows(2) {
-            assert!(w[0] < w[1], "{} !< {}", w[0], w[1]);
+        for [a, b] in FLOOR1_INVERSE_DB_TABLE.array_windows() {
+            assert!(a < b, "{a} !< {b}");
         }
         assert!((FLOOR1_INVERSE_DB_TABLE[255] - 1.0).abs() < 1e-6);
         let first = FLOOR1_INVERSE_DB_TABLE[0];
@@ -607,8 +603,8 @@ mod tests {
         assert_eq!(v[0], 0.0);
         assert_eq!(v[9], 90.0);
         assert_eq!(v[10], -1.0, "x1 自身は render_line が書かない");
-        for w in v[0..10].windows(2) {
-            assert!(w[1] >= w[0]);
+        for [a, b] in v[0..10].array_windows() {
+            assert!(b >= a);
         }
     }
 

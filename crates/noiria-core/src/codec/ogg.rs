@@ -4,7 +4,7 @@
 
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 
 /// Ogg の CRC32: 多項式 0x04C11DB7、反射なし、初期値 0、最終 XOR なし。
 /// (zlib/PNG の CRC32 とは多項式・反射方向が異なる別物)

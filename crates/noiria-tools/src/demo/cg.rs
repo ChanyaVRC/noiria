@@ -4,7 +4,7 @@
 use image::RgbaImage;
 
 use super::bg::{self, add_meteors, hill_night_canvas, rooftop_night_canvas};
-use super::chara::{draw_base, draw_expr, Expr, Opts, Pose, Style, Who};
+use super::chara::{Expr, Opts, Pose, Style, Who, draw_base, draw_expr};
 use super::gfx::*;
 
 /// CG 内の人物が占める領域（スタイル規約のテスト用）。

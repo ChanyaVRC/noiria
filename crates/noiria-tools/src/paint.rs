@@ -459,11 +459,7 @@ pub fn soft_shadow_rect(
             let dy = ((py - cy).abs() - half_h).max(0.0);
             let dist = (dx * dx + dy * dy).sqrt();
             let coverage = if blur <= 0.0 {
-                if dist <= 0.0 {
-                    1.0
-                } else {
-                    0.0
-                }
+                if dist <= 0.0 { 1.0 } else { 0.0 }
             } else {
                 (1.0 - dist / blur).clamp(0.0, 1.0)
             };

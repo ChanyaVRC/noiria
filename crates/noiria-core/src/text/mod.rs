@@ -35,13 +35,13 @@
 //! 切り出してあり、実フォントのメトリクスに依存しないユニットテストで検証できる。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::font::registry::{self, FontKey, FontSource};
-use crate::font::{rasterize, size_q6, Font, GlyphCache};
+use crate::font::{Font, GlyphCache, rasterize, size_q6};
 use crate::pixmap::Pixmap;
 
 mod glyph;
@@ -50,7 +50,7 @@ mod layout;
 mod tests;
 
 use glyph::rasterize_glyph;
-use layout::{alignment_offsets, assign_lines, CharControl, LineChar};
+use layout::{CharControl, LineChar, alignment_offsets, assign_lines};
 
 fn default_font_family() -> String {
     "Yu Gothic UI".to_string()
@@ -514,26 +514,24 @@ impl TextEngine {
     }
 
     fn glyph_for_char(&mut self, base: &FontKey, c: char) -> Option<(u32, u16)> {
-        if let Some(base_id) = self.font_id(base) {
-            if let Some(gid) = self.fonts[base_id as usize]
+        if let Some(base_id) = self.font_id(base)
+            && let Some(gid) = self.fonts[base_id as usize]
                 .font
                 .glyph_id(c)
                 .filter(|&id| id != 0)
-            {
-                return Some((base_id, gid));
-            }
+        {
+            return Some((base_id, gid));
         }
         if self.glyph_missing.contains(&c) {
             return None;
         }
-        if let Some(&cached_id) = self.glyph_fallback_cache.get(&c) {
-            if let Some(gid) = self.fonts[cached_id as usize]
+        if let Some(&cached_id) = self.glyph_fallback_cache.get(&c)
+            && let Some(gid) = self.fonts[cached_id as usize]
                 .font
                 .glyph_id(c)
                 .filter(|&id| id != 0)
-            {
-                return Some((cached_id, gid));
-            }
+        {
+            return Some((cached_id, gid));
         }
         let game_candidates: Vec<FontKey> = self.game_registry.iter_all().cloned().collect();
         for key in game_candidates {
@@ -795,15 +793,15 @@ impl TextEngine {
                 });
             }
             let seg_byte_end = byte_pos;
-            if let Some(ruby) = &seg.ruby {
-                if seg_byte_end > seg_byte_start {
-                    ruby_meta.push((
-                        seg_byte_start,
-                        seg_byte_end,
-                        ruby.clone(),
-                        seg_base_key.clone(),
-                    ));
-                }
+            if let Some(ruby) = &seg.ruby
+                && seg_byte_end > seg_byte_start
+            {
+                ruby_meta.push((
+                    seg_byte_start,
+                    seg_byte_end,
+                    ruby.clone(),
+                    seg_base_key.clone(),
+                ));
             }
         }
 

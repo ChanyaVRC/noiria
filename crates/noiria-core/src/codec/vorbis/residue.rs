@@ -2,7 +2,7 @@
 
 use super::bitreader::BitReader;
 use super::codebook::Codebook;
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 #[derive(Default)]
 pub struct ResidueScratch {

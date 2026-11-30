@@ -157,14 +157,14 @@ fn voicing_penalty(pad: &[i32], bass: i32, melody: &[i32]) -> i32 {
     s.push(bass);
     s.sort_unstable();
     let mut pen = 0;
-    for w in s.windows(2) {
-        let gap = w[1] - w[0];
+    for &[lo, hi] in s.array_windows() {
+        let gap = hi - lo;
         if gap == 0 {
             pen += 20;
         }
-        if gap < 5 && w[1] <= -12 {
+        if gap < 5 && hi <= -12 {
             pen += 30;
-        } else if gap < 3 && w[0] < 4 {
+        } else if gap < 3 && lo < 4 {
             pen += 10;
         }
         if gap == 1 {

@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use deno_core::{op2, OpState};
+use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
 use noiria_core::savedata;
 
@@ -73,11 +73,11 @@ pub(crate) async fn op_wait(state: Rc<RefCell<OpState>>, ms: f64) {
             let _guard = pending_waits.enter();
             while clock.now() < deadline {
                 let _ = rx.changed().await;
-                let gen = tick_sync.requested_generation();
+                let generation = tick_sync.requested_generation();
                 if clock.now() < deadline {
-                    tick_sync.react(gen);
+                    tick_sync.react(generation);
                 } else {
-                    tick_sync.defer_react(gen);
+                    tick_sync.defer_react(generation);
                 }
             }
         }

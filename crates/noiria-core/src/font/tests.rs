@@ -141,7 +141,7 @@ fn cmap_table() -> Vec<u8> {
     sub.extend_from_slice(&0u16.to_be_bytes()); // searchRange
     sub.extend_from_slice(&0u16.to_be_bytes()); // entrySelector
     sub.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
-                                                // endCode
+    // endCode
     sub.extend_from_slice(&0x0044u16.to_be_bytes());
     sub.extend_from_slice(&0xFFFFu16.to_be_bytes());
     // reservedPad
@@ -629,7 +629,7 @@ fn cmap_format12_resolves_bmp_and_supplementary_plane() {
     sub.extend_from_slice(&0u32.to_be_bytes()); // length（未検証）
     sub.extend_from_slice(&0u32.to_be_bytes()); // language
     sub.extend_from_slice(&2u32.to_be_bytes()); // numGroups
-                                                // group0: 'A'..'C' (0x41..0x43) -> glyph 10..12
+    // group0: 'A'..'C' (0x41..0x43) -> glyph 10..12
     sub.extend_from_slice(&0x0041u32.to_be_bytes());
     sub.extend_from_slice(&0x0043u32.to_be_bytes());
     sub.extend_from_slice(&10u32.to_be_bytes());

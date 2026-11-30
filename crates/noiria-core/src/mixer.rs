@@ -1044,8 +1044,8 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// テスト用の純サイン波ソース（無限長）。
     struct SineSource {

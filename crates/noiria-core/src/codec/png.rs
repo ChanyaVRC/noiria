@@ -2,7 +2,7 @@
 //! グレースケール・RGB・パレット・グレースケール+α・RGBA に対応。
 //! 出力は straight RGBA8。
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::deflate::zlib_compress;
 use super::inflate::zlib_decompress_limited_with_capacity;
@@ -530,8 +530,8 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::codecs::png::PngEncoder;
     use image::ImageEncoder;
+    use image::codecs::png::PngEncoder;
 
     /// image クレートで PNG にエンコードし、自作デコーダの出力と
     /// image クレートのデコード結果をピクセル単位で突き合わせる。

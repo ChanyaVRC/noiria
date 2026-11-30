@@ -67,7 +67,7 @@
 //! ビット幅を可変にする必要がある等）を正当化する実利が確認できず、シンプルな独立実装に
 //! 留めた。
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 
 const MAGIC: &[u8; 4] = b"NFC1";
 const BLOCK_SIZE: usize = 4096;

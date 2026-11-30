@@ -3,16 +3,16 @@
 //! `PostMessageW` として注入する。`shot <名前>` は何も撮らず、`NOIRIA_PROF` のログに目印（`mark=<名前>`）を出す。
 //! ログの読み方は `docs/distribution.md` の「実機の遅さを切り分ける」を参照。
 
-use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowLongPtrW, PostMessageW, SetWindowPos, GWL_STYLE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    GWL_STYLE, GetClientRect, GetWindowLongPtrW, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN,
 };
 
 use crate::autotest_script::{Button, Step};

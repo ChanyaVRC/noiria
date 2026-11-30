@@ -5,17 +5,17 @@
 //! PNG を一時ゲームディレクトリへ書き出し、clip= で中央（緑）だけを
 //! 切り出してレイヤへブリットできることを確認する。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crossbeam_channel::unbounded;
-use noiria_core::assets::{save_png, GameDir};
+use noiria_core::assets::{GameDir, save_png};
 use noiria_core::codec::video::VideoSource;
 use noiria_core::scene::{Page, Scene};
 
 use super::video::{
-    next_video_pixmap, playback_loop, push_recycle, PlaybackControl, PlaybackJob, VideoCommitHook,
-    VideoEventKind, VideoEvents,
+    PlaybackControl, PlaybackJob, VideoCommitHook, VideoEventKind, VideoEvents, next_video_pixmap,
+    playback_loop, push_recycle,
 };
 use super::*;
 
@@ -238,14 +238,15 @@ fn layer_move_path_rejects_short_spline_and_attaches_segments_on_back_page() {
         accel: 0.0,
     }];
     assert!(es.layer_move_path(id, "back", short, true).is_err());
-    assert!(es
-        .scene
-        .lock()
-        .unwrap()
-        .layer(Page::Back, id)
-        .unwrap()
-        .tween
-        .is_none());
+    assert!(
+        es.scene
+            .lock()
+            .unwrap()
+            .layer(Page::Back, id)
+            .unwrap()
+            .tween
+            .is_none()
+    );
 
     es.layer_move_path(
         id,
@@ -1677,15 +1678,18 @@ fn oversized_dimensions_are_errors_not_allocations() {
     let dir = temp_game_dir("oversized-dims-test");
     let es = make_engine_state(&dir);
     let id = es.layer_new("image").unwrap();
-    assert!(es
-        .layer_fill(id, "fore", 100_000, 100_000, 0, 0, 0, 255)
-        .is_err());
-    assert!(es
-        .layer_fill(id, "fore", 1 << 31, 1 << 31, 0, 0, 0, 255)
-        .is_err());
-    assert!(es
-        .layer_msgbox(id, "fore", 100_000, 100_000, 4, 0, 0, 0, 255)
-        .is_err());
+    assert!(
+        es.layer_fill(id, "fore", 100_000, 100_000, 0, 0, 0, 255)
+            .is_err()
+    );
+    assert!(
+        es.layer_fill(id, "fore", 1 << 31, 1 << 31, 0, 0, 0, 255)
+            .is_err()
+    );
+    assert!(
+        es.layer_msgbox(id, "fore", 100_000, 100_000, 4, 0, 0, 0, 255)
+            .is_err()
+    );
     assert!(es.thumb_capture_sized(100_000, 100_000).is_err());
     assert!(es.layer_fill(id, "fore", 8, 8, 0, 0, 0, 255).is_ok());
     std::fs::remove_dir_all(&dir).ok();

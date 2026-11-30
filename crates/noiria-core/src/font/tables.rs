@@ -1,9 +1,9 @@
 //! 固定レイアウトの単純なテーブル群: head / maxp / hhea / hmtx / OS/2 / name。
 //! glyf 系（可変長・入れ子構造）は `glyf.rs`、cmap は `cmap.rs` に分離。
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
-use super::reader::{u16_at, Reader};
+use super::reader::{Reader, u16_at};
 
 pub(crate) struct Head {
     pub units_per_em: u16,

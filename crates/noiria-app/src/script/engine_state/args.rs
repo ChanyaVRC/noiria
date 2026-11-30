@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 
 #[cfg(feature = "engine-v8")]
-use noiria_core::text::{LocateArgs, TextAlign, MAX_OUTLINE_WIDTH};
+use noiria_core::text::{LocateArgs, MAX_OUTLINE_WIDTH, TextAlign};
 use noiria_core::text::{TextEngine, TextSegment, TextStyle};
 #[cfg(feature = "engine-v8")]
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "engine-v8")]
 use crate::script::numconv::{
-    de_opt_coord, de_opt_i32, de_opt_u32, de_opt_u8, de_time_ms, de_u32, to_u8,
+    de_opt_coord, de_opt_i32, de_opt_u8, de_opt_u32, de_time_ms, de_u32, to_u8,
 };
 
 #[derive(Default, Clone)]

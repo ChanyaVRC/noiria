@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use noiria_tools::export::{
-    run_export, run_export_with_policy, ExportOptions, ExportPolicy, Target,
+    ExportOptions, ExportPolicy, Target, run_export, run_export_with_policy,
 };
 use noiria_tools::testutil::TestRoot;
 

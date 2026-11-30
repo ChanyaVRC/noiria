@@ -8,7 +8,8 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::mem::DropGuard;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 struct GuardAlloc;
 
@@ -46,21 +47,25 @@ unsafe impl GlobalAlloc for GuardAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         check(layout.size());
         track(layout.size() as isize);
-        System.alloc(layout)
+        // SAFETY: 契約は呼び出し元（GlobalAlloc の利用者）から System へそのまま引き継ぐ。
+        unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         check(layout.size());
         track(layout.size() as isize);
-        System.alloc_zeroed(layout)
+        // SAFETY: 同上。
+        unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         track(-(layout.size() as isize));
-        System.dealloc(ptr, layout)
+        // SAFETY: 同上。
+        unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         check(new_size);
         track(new_size as isize - layout.size() as isize);
-        System.realloc(ptr, layout, new_size)
+        // SAFETY: 同上。
+        unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
@@ -69,13 +74,9 @@ static ALLOC: GuardAlloc = GuardAlloc;
 
 /// `f` の実行中、このスレッドでの 1 回の確保が `limit` バイトを超えたら panic する。
 pub fn with_alloc_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            let _ = LIMIT.try_with(|l| l.set(usize::MAX));
-        }
-    }
-    let _reset = Reset;
+    let _reset = DropGuard::new((), |()| {
+        let _ = LIMIT.try_with(|l| l.set(usize::MAX));
+    });
     LIMIT.with(|l| l.set(limit));
     f()
 }
@@ -194,7 +195,7 @@ pub fn fuzz_with(
     label: &str,
     seed: u64,
     cases: usize,
-    mut gen: impl FnMut(&mut Lcg) -> Vec<u8>,
+    mut make_input: impl FnMut(&mut Lcg) -> Vec<u8>,
     run: impl Fn(&[u8]),
 ) {
     // 深追い用: NOIRIA_FUZZ_SCALE=20 で件数を 20 倍にする（既定の件数は CI 向けに数秒以内）。
@@ -208,7 +209,7 @@ pub fn fuzz_with(
     let mut n_fail = 0usize;
     let trace = std::env::var_os("NOIRIA_FUZZ_TRACE").is_some();
     for case in 0..cases {
-        let input = gen(&mut rng);
+        let input = make_input(&mut rng);
         if trace {
             // 固まった入力を特定するため、実行前に現在の入力を書き出す（NOIRIA_FUZZ_TRACE=1 のときだけ）。
             let _ = std::fs::write(std::env::temp_dir().join("noiria_fuzz_current.bin"), &input);

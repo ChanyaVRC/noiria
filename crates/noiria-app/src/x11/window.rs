@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::Select;
-use noiria_core::compose::{compose_frame, ComposeBufs};
+use noiria_core::compose::{ComposeBufs, compose_frame};
 use noiria_core::pixmap::Pixmap;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedSender;
 
 use super::{conn, keymap, proto};
-use crate::bridge::{frame_wait, lock_scene, needs_redraw, InputEvent, SharedScene, UserEvent};
+use crate::bridge::{InputEvent, SharedScene, UserEvent, frame_wait, lock_scene, needs_redraw};
 use crate::icon::AppIcon;
 use crate::input::{self, CloseGate, KeyAct, KeyEv, KeyTracker, RepeatFilter};
 use crate::viewport::{self, LetterboxCache, Viewport};
@@ -614,10 +614,11 @@ fn handle_key_down(
 }
 
 fn handle_key_up(v: &mut View, km: &keymap::Keymap, tx: &UnboundedSender<InputEvent>, keycode: u8) {
-    if let Some(key) = keymap::to_input_key(km.keysym(keycode, 0)) {
-        if input::is_keyup_tracked(&key) && v.keys.release(&key) {
-            v.send(tx, "keyup", key);
-        }
+    if let Some(key) = keymap::to_input_key(km.keysym(keycode, 0))
+        && input::is_keyup_tracked(&key)
+        && v.keys.release(&key)
+    {
+        v.send(tx, "keyup", key);
     }
 }
 

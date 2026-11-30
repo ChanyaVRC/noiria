@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use deno_core::{op2, OpState};
+use deno_core::{OpState, op2};
 
 use crate::bridge::InputEvent;
 use crate::script::state::{InputRx, InputWaitEpoch};

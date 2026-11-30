@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 
 struct BitReader<'a> {
     data: &'a [u8],

@@ -14,7 +14,7 @@
 //! コマンドは `;` で区切れる（アリティが固定なので省略も可）。`repeat` は構文上その場で
 //! 展開し、実行側は平らな [`Step`] 列だけを見る。時間は仮想クロック（`headless.rs`）基準。
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 /// 展開後ステップ数の上限（`repeat 999999999 {…}` のような誤記でメモリを食い潰さないため）。
 const MAX_STEPS: usize = 2_000_000;

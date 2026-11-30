@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use image::RgbaImage;
-use noiria_tools::demo::chara::{render_sprites, Expr, Who};
+use noiria_tools::demo::chara::{Expr, Who, render_sprites};
 use noiria_tools::demo::{bg, cg};
 
 fn demo_dir() -> PathBuf {
@@ -155,10 +155,11 @@ fn sprites_have_no_dark_halo_on_translucent_edges() {
             "{who}: 半透明エッジが暗く滲んでいる (mean={mean})"
         );
         // 完全透明画素の RGB は 0（無意味な色を持たない）
-        assert!(img
-            .pixels()
-            .filter(|p| p[3] == 0)
-            .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0));
+        assert!(
+            img.pixels()
+                .filter(|p| p[3] == 0)
+                .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+        );
     }
 }
 
@@ -363,8 +364,11 @@ fn bgm_files_meet_loop_quality() {
             let w = 256;
             let mut seam: Vec<f32> = c[n - w..].to_vec();
             seam.extend_from_slice(&c[..w]);
-            let d: f32 =
-                seam.windows(2).map(|p| (p[1] - p[0]).abs()).sum::<f32>() / (seam.len() - 1) as f32;
+            let d: f32 = seam
+                .array_windows()
+                .map(|[a, b]| (b - a).abs())
+                .sum::<f32>()
+                / (seam.len() - 1) as f32;
             assert!(d < 0.02, "{name}: ループ境界不連続 {d}");
         }
         let (a, b) = (&ch[0], &ch[1]);

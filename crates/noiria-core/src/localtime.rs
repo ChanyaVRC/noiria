@@ -39,7 +39,7 @@ pub fn now_local() -> Option<LocalTime> {
         milliseconds: u16,
     }
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetLocalTime(out: *mut SystemTime);
     }
     let mut st = SystemTime::default();
@@ -78,7 +78,7 @@ pub fn now_local() -> Option<LocalTime> {
     type TimeT = c_long;
     #[cfg(any(target_pointer_width = "64", target_env = "musl"))]
     type TimeT = i64;
-    extern "C" {
+    unsafe extern "C" {
         fn time(t: *mut TimeT) -> TimeT;
         fn localtime_r(t: *const TimeT, out: *mut Tm) -> *mut Tm;
     }

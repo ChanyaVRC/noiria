@@ -11,12 +11,12 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use noiria_core::assets::GameDir;
-use noiria_core::pixmap::{checked_dims, Pixmap};
+use noiria_core::pixmap::{Pixmap, checked_dims};
 use noiria_core::savedata;
 
 use crate::bridge::LockExt;

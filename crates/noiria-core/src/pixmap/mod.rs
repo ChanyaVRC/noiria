@@ -78,22 +78,18 @@ impl Pixmap {
     pub fn from_rgba_straight(width: u32, height: u32, rgba: &[u8]) -> Self {
         assert_eq!(rgba.len(), (width as usize) * (height as usize) * 4);
         let mut data = vec![0u8; rgba.len()];
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 availability was checked above; slices are disjoint and equal length.
-                unsafe {
-                    simd::premultiply_rgba_avx2_raw(rgba.as_ptr(), data.as_mut_ptr(), rgba.len())
-                };
-            } else {
-                // SAFETY: SSE2 is guaranteed on x86_64; slices are disjoint and equal length.
-                unsafe {
-                    simd::premultiply_rgba_sse2_raw(rgba.as_ptr(), data.as_mut_ptr(), rgba.len())
-                };
+        cfg_select! {
+            target_arch = "x86_64" => {
+                if is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 availability was checked above.
+                    unsafe { simd::premultiply_rgba_avx2(rgba, &mut data) };
+                } else {
+                    // SAFETY: SSE2 is guaranteed on x86_64.
+                    unsafe { simd::premultiply_rgba_sse2(rgba, &mut data) };
+                }
             }
+            _ => premultiply_rgba_scalar(rgba, &mut data),
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        premultiply_rgba_scalar(rgba, &mut data);
         Self {
             width,
             height,
@@ -104,20 +100,18 @@ impl Pixmap {
     /// 所有するストレートアルファ RGBA8 バッファを in-place でプリマルチプライして包む（追加確保ゼロ）。
     pub fn from_rgba_straight_owned(width: u32, height: u32, mut rgba: Vec<u8>) -> Self {
         assert_eq!(rgba.len(), (width as usize) * (height as usize) * 4);
-        #[cfg(target_arch = "x86_64")]
-        {
-            let ptr = rgba.as_mut_ptr();
-            let len = rgba.len();
-            if is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 availability was checked above; in-place pointer is valid for `len` bytes.
-                unsafe { simd::premultiply_rgba_avx2_raw(ptr, ptr, len) };
-            } else {
-                // SAFETY: SSE2 is guaranteed on x86_64; in-place pointer is valid for `len` bytes.
-                unsafe { simd::premultiply_rgba_sse2_raw(ptr, ptr, len) };
+        cfg_select! {
+            target_arch = "x86_64" => {
+                if is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 availability was checked above.
+                    unsafe { simd::premultiply_rgba_in_place_avx2(&mut rgba) };
+                } else {
+                    // SAFETY: SSE2 is guaranteed on x86_64.
+                    unsafe { simd::premultiply_rgba_in_place_sse2(&mut rgba) };
+                }
             }
+            _ => premultiply_rgba_in_place_scalar(&mut rgba),
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        premultiply_rgba_in_place_scalar(&mut rgba);
         Self {
             width,
             height,
@@ -239,40 +233,37 @@ impl Pixmap {
         let s_base = ((y0 - y) as usize * src.width as usize + (x0 - x) as usize) * 4;
         let rows = (y1 - y0) as usize;
 
-        #[cfg(target_arch = "x86_64")]
-        {
-            let rect = simd::BlitRect {
-                d_base,
-                dst_stride,
-                s_base,
-                src_stride,
-                row_bytes,
-                rows,
-                opacity: o,
-            };
-            if is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 availability was checked above.
-                unsafe {
-                    simd::blit_rect_avx2(&mut self.data, &src.data, rect);
-                }
-            } else {
-                // SAFETY: SSE2 is guaranteed on x86_64.
-                unsafe {
-                    simd::blit_rect_sse2(&mut self.data, &src.data, rect);
+        cfg_select! {
+            target_arch = "x86_64" => {
+                let rect = simd::BlitRect {
+                    d_base,
+                    dst_stride,
+                    s_base,
+                    src_stride,
+                    row_bytes,
+                    rows,
+                    opacity: o,
+                };
+                if is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 availability was checked above.
+                    unsafe { simd::blit_rect_avx2(&mut self.data, &src.data, rect) };
+                } else {
+                    // SAFETY: SSE2 is guaranteed on x86_64.
+                    unsafe { simd::blit_rect_sse2(&mut self.data, &src.data, rect) };
                 }
             }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        for r in 0..rows {
-            let d0 = d_base + r * dst_stride;
-            let s0 = s_base + r * src_stride;
-            let dst_row = &mut self.data[d0..d0 + row_bytes];
-            let src_row = &src.data[s0..s0 + row_bytes];
-            if opacity == 255 {
-                blit_row_opaque_scalar(dst_row, src_row);
-            } else {
-                blit_row_opacity_scalar(dst_row, src_row, o);
+            _ => {
+                for r in 0..rows {
+                    let d0 = d_base + r * dst_stride;
+                    let s0 = s_base + r * src_stride;
+                    let dst_row = &mut self.data[d0..d0 + row_bytes];
+                    let src_row = &src.data[s0..s0 + row_bytes];
+                    if opacity == 255 {
+                        blit_row_opaque_scalar(dst_row, src_row);
+                    } else {
+                        blit_row_opacity_scalar(dst_row, src_row, o);
+                    }
+                }
             }
         }
     }
@@ -289,32 +280,19 @@ impl Pixmap {
             self.data[..len].copy_from_slice(&b.data[..len]);
             return;
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 availability was checked above.
-                unsafe {
-                    simd::lerp_bytes_avx2(
-                        &mut self.data[..len],
-                        &a.data[..len],
-                        &b.data[..len],
-                        t256,
-                    );
-                }
-            } else {
-                // SAFETY: SSE2 is guaranteed on x86_64.
-                unsafe {
-                    simd::lerp_bytes_sse2(
-                        &mut self.data[..len],
-                        &a.data[..len],
-                        &b.data[..len],
-                        t256,
-                    );
+        let (out, a, b) = (&mut self.data[..len], &a.data[..len], &b.data[..len]);
+        cfg_select! {
+            target_arch = "x86_64" => {
+                if is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 availability was checked above.
+                    unsafe { simd::lerp_bytes_avx2(out, a, b, t256) };
+                } else {
+                    // SAFETY: SSE2 is guaranteed on x86_64.
+                    unsafe { simd::lerp_bytes_sse2(out, a, b, t256) };
                 }
             }
+            _ => lerp_bytes_scalar(out, a, b, t256),
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        lerp_bytes_scalar(&mut self.data[..len], &a.data[..len], &b.data[..len], t256);
     }
 
     /// ルール画像によるユニバーサルトランジション合成。

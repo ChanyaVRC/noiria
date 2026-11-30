@@ -17,7 +17,7 @@ PATH interop が絡む相性問題）。**必ず `bash scripts/wsl-test.sh`
 ## 前提
 
 - WSL2 + Ubuntu（`wsl --install` 等で導入済みのこと）
-- WSL 内に rustup 済みの Rust ツールチェイン（`rustc`/`cargo` が通ること）
+- WSL 内に rustup 済みの Rust ツールチェイン（Rust 1.100 以上。`rustc`/`cargo` が通ること）
 - `noiria` リポジトリ単体でビルド可能。[`tsint`](https://crates.io/crates/tsint) (`0.2.0`) および [`vp9dec`](https://crates.io/crates/vp9dec) (`0.2.0`) は **crates.io から自動取得されるため、sibling リポジトリの clone は不要**。
   ローカルで `tsint` / `vp9dec` を同時に編集・検証したい場合のみ、任意の位置に clone したうえで `.cargo/config.toml`（または `Cargo.toml`）に `[patch.crates-io]` を追加して上書きする:
 

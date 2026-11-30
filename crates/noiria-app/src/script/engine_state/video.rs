@@ -1,5 +1,6 @@
 //! 動画再生ワーカー・フレーム再利用・`EngineState` の動画制御メソッド。
 
+use std::mem::DropGuard;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -177,14 +178,6 @@ impl Drop for Videos {
     }
 }
 
-struct PlaybackStateGuard(Arc<AtomicBool>);
-
-impl Drop for PlaybackStateGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
-    }
-}
-
 const MAX_RECYCLE_PIXMAPS: usize = 4;
 
 pub(super) fn push_recycle(recycle: &mut Vec<Arc<Pixmap>>, pixmap: Arc<Pixmap>) {
@@ -204,19 +197,19 @@ pub(super) fn next_video_pixmap(
         .iter_mut()
         .position(|p| Arc::get_mut(p).is_some())
         .map(|i| recycle.swap_remove(i));
-    if let Some(mut arc) = reusable {
-        if let Some(pm) = Arc::get_mut(&mut arc) {
-            if !source.next_frame_into(&mut pm.data)? {
-                recycle.push(arc);
-                return Ok(None);
-            }
-            let (w, h) = (source.width(), source.height());
-            assert_eq!(pm.data.len(), (w as usize) * (h as usize) * 4);
-            debug_assert!(pm.data.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
-            pm.width = w;
-            pm.height = h;
-            return Ok(Some(arc));
+    if let Some(mut arc) = reusable
+        && let Some(pm) = Arc::get_mut(&mut arc)
+    {
+        if !source.next_frame_into(&mut pm.data)? {
+            recycle.push(arc);
+            return Ok(None);
         }
+        let (w, h) = (source.width(), source.height());
+        assert_eq!(pm.data.len(), (w as usize) * (h as usize) * 4);
+        debug_assert!(pm.data.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        pm.width = w;
+        pm.height = h;
+        return Ok(Some(arc));
     }
     let mut rgba = Vec::new();
     if !source.next_frame_into(&mut rgba)? {
@@ -289,7 +282,9 @@ pub(super) fn playback_loop(job: PlaybackJob) {
         playback_generation,
         playing,
     } = job;
-    let _playing_guard = PlaybackStateGuard(playing.clone());
+    let _playing_guard = DropGuard::new(playing.clone(), |playing| {
+        playing.store(false, Ordering::Relaxed);
+    });
     let fps = if source.fps() > 0.0 {
         source.fps() as f64
     } else {
@@ -454,12 +449,11 @@ pub(super) fn playback_loop(job: PlaybackJob) {
                     let mut events = events.lock_unpoisoned();
                     events.displayed_count = events.displayed_count.saturating_add(1);
                     events.last_displayed_frame = Some(index);
-                    if let Some((kind, revision)) = pending_boundary_event {
-                        if kind != VideoEventKind::SegLoop
-                            || segment_revision.load(Ordering::SeqCst) == revision
-                        {
-                            events.signal(kind);
-                        }
+                    if let Some((kind, revision)) = pending_boundary_event
+                        && (kind != VideoEventKind::SegLoop
+                            || segment_revision.load(Ordering::SeqCst) == revision)
+                    {
+                        events.signal(kind);
                     }
                     if period_due {
                         events.signal(VideoEventKind::Period);
@@ -810,17 +804,17 @@ impl EngineState {
 
     pub(crate) fn video_take_event(&mut self, kind: &str) -> bool {
         let parsed = VideoEventKind::parse(kind);
-        if kind == "any" || parsed == Some(VideoEventKind::Prepare) {
-            if let Some(prepared) = self.videos.prepared.as_ref() {
-                let mut events = prepared.events.lock_unpoisoned();
-                let taken = if kind == "any" {
-                    events.take_any()
-                } else {
-                    events.take(VideoEventKind::Prepare)
-                };
-                if taken {
-                    return true;
-                }
+        if (kind == "any" || parsed == Some(VideoEventKind::Prepare))
+            && let Some(prepared) = self.videos.prepared.as_ref()
+        {
+            let mut events = prepared.events.lock_unpoisoned();
+            let taken = if kind == "any" {
+                events.take_any()
+            } else {
+                events.take(VideoEventKind::Prepare)
+            };
+            if taken {
+                return true;
             }
         }
         let Some(current) = self.videos.current.as_ref() else {

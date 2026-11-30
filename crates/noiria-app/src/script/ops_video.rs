@@ -1,10 +1,10 @@
 //! 動画再生 ops。実処理は `engine_state::EngineState` に委譲する
 //! （V8 非依存のロジック。再生スレッド本体も `engine_state::playback_loop` へ移設済み）。
 
-use deno_core::{op2, OpState};
+use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
 
-use crate::script::engine_state::{video_optional_frame, EngineState};
+use crate::script::engine_state::{EngineState, video_optional_frame};
 use crate::script::numconv::to_u32;
 use crate::script::util::err;
 

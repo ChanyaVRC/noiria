@@ -165,11 +165,7 @@ impl Adsr {
             return 0.0;
         }
         if t < self.a {
-            if self.a <= 1e-6 {
-                1.0
-            } else {
-                t / self.a
-            }
+            if self.a <= 1e-6 { 1.0 } else { t / self.a }
         } else if t < self.a + self.d {
             let dt = (t - self.a) / self.d.max(1e-6);
             1.0 + (self.s - 1.0) * dt
@@ -177,11 +173,7 @@ impl Adsr {
             self.s
         } else {
             let rt = (t - hold) / self.r.max(1e-6);
-            if rt >= 1.0 {
-                0.0
-            } else {
-                self.s * (1.0 - rt)
-            }
+            if rt >= 1.0 { 0.0 } else { self.s * (1.0 - rt) }
         }
     }
 }
@@ -295,10 +287,10 @@ impl Chorus {
         let mut voices_r = Vec::new();
         for _ in 0..voices {
             let base = 9.0 + rng.next_f32().abs() * 10.0; // 9〜19ms
-                                                          // 深さ 2〜5ms → 1〜2.5ms（約半分）: ユーザー評価「うなりが深すぎる」への
-                                                          // 聴感優先の調整（docs/bgm-design-notes.md §6.4）。変調ディレイの深さは
-                                                          // そのままピッチ揺れ→合成後の振幅うなりの深さになるため半減した。
-                                                          // 0にはしない（完全に静的な音への逆戻り禁止）。
+            // 深さ 2〜5ms → 1〜2.5ms（約半分）: ユーザー評価「うなりが深すぎる」への
+            // 聴感優先の調整（docs/bgm-design-notes.md §6.4）。変調ディレイの深さは
+            // そのままピッチ揺れ→合成後の振幅うなりの深さになるため半減した。
+            // 0にはしない（完全に静的な音への逆戻り禁止）。
             let depth = 1.0 + rng.next_f32().abs() * 1.5; // 1〜2.5ms
             let rate = 0.15 + rng.next_f32().abs() * 0.45; // 0.15〜0.6Hz
             let ph0 = rng.next_f32().abs();

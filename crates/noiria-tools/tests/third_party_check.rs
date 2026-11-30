@@ -82,10 +82,8 @@ fn dependency_closure(filter_platform: &str) -> BTreeSet<(String, String)> {
                 || kinds
                     .iter()
                     .any(|k| matches!(k["kind"].as_str(), None | Some("build")));
-            if keep {
-                if let Some(pkg_id) = dep["pkg"].as_str() {
-                    stack.push(pkg_id);
-                }
+            if keep && let Some(pkg_id) = dep["pkg"].as_str() {
+                stack.push(pkg_id);
             }
         }
     }

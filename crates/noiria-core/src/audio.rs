@@ -25,15 +25,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context, Result};
-use crossbeam_channel::{select, Receiver, Sender};
+use anyhow::{Context, Result, bail, ensure};
+use crossbeam_channel::{Receiver, Sender, select};
 
 use crate::assets::GameDir;
 use crate::codec::ogg::{OggBookmark, OggPacketReader};
 use crate::codec::vorbis::VorbisStreamDecoder;
-use crate::codec::wav::{parse_header as parse_wav_header, WavHeader};
+use crate::codec::wav::{WavHeader, parse_header as parse_wav_header};
 pub use crate::mixer::FadeThen;
-use crate::mixer::{ChannelConverter, Mixer, PcmSource, PreparedSource, Resampler, NUM_SLOTS};
+use crate::mixer::{ChannelConverter, Mixer, NUM_SLOTS, PcmSource, PreparedSource, Resampler};
 
 pub const CH_BGM: usize = 0;
 pub const CH_SE: usize = 1;
@@ -707,17 +707,10 @@ impl OutputDevice for crate::alsa_out::AlsaOutput {
 /// **OS ごとの分岐はここ 1 箇所だけ**（Windows=WASAPI / Unix=ALSA(dlopen) /
 /// それ以外は未対応として常に Err = 無音続行）。
 fn system_open() -> OpenDevice {
-    #[cfg(windows)]
-    {
-        Box::new(|| Ok(Box::new(crate::wasapi_out::WasapiOutput::open_default()?)))
-    }
-    #[cfg(unix)]
-    {
-        Box::new(|| Ok(Box::new(crate::alsa_out::AlsaOutput::open_default()?)))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        Box::new(|| bail!("このプラットフォームでは音声出力は未実装です"))
+    cfg_select! {
+        windows => Box::new(|| Ok(Box::new(crate::wasapi_out::WasapiOutput::open_default()?))),
+        unix => Box::new(|| Ok(Box::new(crate::alsa_out::AlsaOutput::open_default()?))),
+        _ => Box::new(|| bail!("このプラットフォームでは音声出力は未実装です")),
     }
 }
 

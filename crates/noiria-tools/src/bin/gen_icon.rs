@@ -13,7 +13,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use image::RgbaImage;
 use noiria_tools::paint::{self, Color};
 

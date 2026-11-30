@@ -68,7 +68,7 @@ use std::sync::Arc;
 #[cfg(not(any(unix, windows)))]
 use std::sync::Mutex;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 
 const MAGIC: &[u8; 4] = b"NPK1";
 const VERSION: u16 = 1;
@@ -426,36 +426,35 @@ impl PakSource {
                 Ok(n)
             }
             Self::File { file, .. } => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::FileExt;
-                    loop {
-                        match file.read_at(buf, offset) {
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            other => return other,
+                cfg_select! {
+                    unix => {
+                        use std::os::unix::fs::FileExt;
+                        loop {
+                            match file.read_at(buf, offset) {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                other => return other,
+                            }
                         }
                     }
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::FileExt;
-                    // seek_read はファイルポインタも更新するが、全ての読み出しが明示オフセットを
-                    // 渡しカーネルが同期ハンドルの排他を保つため並行呼び出しでも干渉しない。
-                    loop {
-                        match file.seek_read(buf, offset) {
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            other => return other,
+                    windows => {
+                        use std::os::windows::fs::FileExt;
+                        // seek_read はファイルポインタも更新するが、全ての読み出しが明示オフセットを
+                        // 渡しカーネルが同期ハンドルの排他を保つため並行呼び出しでも干渉しない。
+                        loop {
+                            match file.seek_read(buf, offset) {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                other => return other,
+                            }
                         }
                     }
-                }
-                #[cfg(not(any(unix, windows)))]
-                {
-                    let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
-                    f.seek(SeekFrom::Start(offset))?;
-                    loop {
-                        match f.read(buf) {
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            other => return other,
+                    _ => {
+                        let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+                        f.seek(SeekFrom::Start(offset))?;
+                        loop {
+                            match f.read(buf) {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                other => return other,
+                            }
                         }
                     }
                 }

@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Receiver};
-use noiria_core::assets::{save_png, GameDir};
-use noiria_core::audio::{channel_index, AudioShared};
+use crossbeam_channel::{Receiver, unbounded};
+use noiria_core::assets::{GameDir, save_png};
+use noiria_core::audio::{AudioShared, channel_index};
 use noiria_core::pixmap::Pixmap;
 use noiria_core::scene::Scene;
 use tokio::sync::Notify;
@@ -17,8 +17,8 @@ use crate::bridge::{
     InputEvent, InputSync, PendingWaits, SharedScene, TickSync, UserEvent, WakeSink,
 };
 use crate::clock::Clock;
-use crate::script::engine_state::SharedOpLog;
 use crate::script::EngineCtx;
+use crate::script::engine_state::SharedOpLog;
 
 #[derive(Clone, Copy, Debug)]
 enum Engine {
@@ -228,10 +228,14 @@ fn numeric_arguments_follow_one_rule_on_both_engines() {
             "`{frag}` を含む行が無い: {log:#?}"
         )
     };
-    has("layer_set_props 1 fore LayerProps { x: Some(11), y: Some(-11), z: Some(0), opacity: Some(128), visible: Some(true) }");
+    has(
+        "layer_set_props 1 fore LayerProps { x: Some(11), y: Some(-11), z: Some(0), opacity: Some(128), visible: Some(true) }",
+    );
     has("x: Some(1073741823), y: Some(-1073741823), z: None, opacity: Some(255)");
     has("x: Some(0), y: None, z: None, opacity: Some(0)");
-    has("layer_move 1 fore MoveArgs { to_x: Some(3), to_y: None, to_opacity: Some(255), time_ms: 401, accel: 0.0 }");
+    has(
+        "layer_move 1 fore MoveArgs { to_x: Some(3), to_y: None, to_opacity: Some(255), time_ms: 401, accel: 0.0 }",
+    );
     has("to_x: Some(0), to_y: Some(0), to_opacity: None, time_ms: 0");
     has("to_x: Some(5), to_y: None, to_opacity: None, time_ms: 4294967295");
     has("layer_fill 1 fore 0x2 rgba=(2,3,255,255)");

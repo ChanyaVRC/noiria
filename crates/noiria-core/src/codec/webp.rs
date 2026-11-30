@@ -14,7 +14,7 @@
 
 use std::io::Cursor;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use image_webp::{ColorType, WebPDecoder, WebPEncoder};
 
 /// デコードを受け付ける最大画素数（8192x8192）。ヘッダの申告する寸法だけで巨大な確保をさせない。

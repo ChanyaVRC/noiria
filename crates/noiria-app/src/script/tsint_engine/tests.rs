@@ -339,7 +339,7 @@ fn click() -> InputEvent {
 #[cfg(windows)]
 fn begin_1ms_timer_period() {
     #[link(name = "winmm")]
-    extern "system" {
+    unsafe extern "system" {
         fn timeBeginPeriod(period: u32) -> u32;
     }
     // SAFETY: 引数は有効な分解能（ms）。プロセス内で有効なだけで状態を壊さない。
@@ -360,7 +360,7 @@ fn process_cpu_ms() -> f64 {
         hi: u32,
     }
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
         fn GetProcessTimes(
             h: isize,

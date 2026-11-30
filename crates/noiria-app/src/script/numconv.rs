@@ -12,11 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer};
 
 fn rounded(n: f64) -> f64 {
-    if n.is_finite() {
-        n.round()
-    } else {
-        0.0
-    }
+    if n.is_finite() { n.round() } else { 0.0 }
 }
 
 pub(crate) fn to_u8(n: f64) -> u8 {

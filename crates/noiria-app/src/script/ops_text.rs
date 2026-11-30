@@ -2,7 +2,7 @@
 //! Scene にはラスタ済みグリフ (RasterText) を渡す。テキストは常に fore ページ対象。
 //! 実処理は `engine_state::EngineState` に委譲する（V8 非依存のロジック）。
 
-use deno_core::{op2, OpState};
+use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
 use noiria_core::text::GlyphRect;
 

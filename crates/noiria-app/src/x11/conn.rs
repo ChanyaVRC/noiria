@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 /// パース済み DISPLAY（ローカル X11 のみサポート）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,10 +46,10 @@ pub(crate) fn parse_display(s: &str) -> Result<DisplaySpec> {
 /// 通常はユーザーのデスクトップ DISPLAY を汚さない。未設定時は標準の `DISPLAY`
 /// を使う。
 pub(crate) fn resolve_display_env() -> Result<String> {
-    if let Ok(v) = env::var("NOIRIA_X11_TEST_DISPLAY") {
-        if !v.is_empty() {
-            return Ok(v);
-        }
+    if let Ok(v) = env::var("NOIRIA_X11_TEST_DISPLAY")
+        && !v.is_empty()
+    {
+        return Ok(v);
     }
     env::var("DISPLAY").context("環境変数 DISPLAY が設定されていません")
 }
@@ -90,20 +90,20 @@ const FAMILY_LOCAL: u16 = 256;
 const FAMILY_WILD: u16 = 65535;
 
 fn xauthority_path() -> Option<PathBuf> {
-    if let Ok(p) = env::var("XAUTHORITY") {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
+    if let Ok(p) = env::var("XAUTHORITY")
+        && !p.is_empty()
+    {
+        return Some(PathBuf::from(p));
     }
     let home = env::var("HOME").ok()?;
     Some(PathBuf::from(home).join(".Xauthority"))
 }
 
 fn local_hostname() -> String {
-    if let Ok(h) = env::var("HOSTNAME") {
-        if !h.is_empty() {
-            return h;
-        }
+    if let Ok(h) = env::var("HOSTNAME")
+        && !h.is_empty()
+    {
+        return h;
     }
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())

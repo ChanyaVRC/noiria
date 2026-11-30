@@ -224,8 +224,8 @@ AfterEr[ct]
     assert_log_contains(&log, &printed("\"キャラ\"")); // [name text=]
     assert_log_contains(&log, &printed("null")); // [name]（属性なし）で名前欄を外す
     assert_log_contains(&log, &printed("50")); // [delay speed=20] → cps = 1000/20 = 50
-                                               // [endnowait] 後の本文は cps>0 で印字される（[nowait] の解除確認。直前の [delay speed=20]
-                                               // により cps=50 になっている — [delay] の効果の実地確認も兼ねる）。
+    // [endnowait] 後の本文は cps>0 で印字される（[nowait] の解除確認。直前の [delay speed=20]
+    // により cps=50 になっている — [delay] の効果の実地確認も兼ねる）。
     assert!(
         log.iter()
             .any(|l| l.contains("cps=50") && l.contains(&printed("AfterNW"))),
@@ -599,9 +599,9 @@ A[r]B[r]C[r]D[r]E[r]F[r]G[r]H[r]I[r]J[r]K[r]L[style linespacing=-30]
     assert_logs_match(&v8_log, &tsint_log);
 
     let reflow_pairs = v8_log
-        .windows(2)
-        .filter(|pair| {
-            pair[0].contains("text_style 3 align=Left") && pair[1].contains("text_reflow 3")
+        .array_windows()
+        .filter(|[style, reflow]| {
+            style.contains("text_style 3 align=Left") && reflow.contains("text_reflow 3")
         })
         .count();
     assert_eq!(

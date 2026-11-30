@@ -4,8 +4,12 @@
 //! 1920x1080 へ 1 フレーム約 1〜2ms。画素の位置は中心合わせ（`(dx + 0.5) * sw / dw - 0.5`）。
 
 use std::cell::RefCell;
+use std::mem::DropGuard;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+#[cfg(target_arch = "x86_64")]
+use crate::x86::{load128, load256, store128, store256};
 
 const MAX_THREADS: usize = 16;
 
@@ -95,18 +99,18 @@ fn vert_row(r0: &[u32], r1: &[u32], wy: u32, dst: &mut [u32]) {
         dst.copy_from_slice(r1);
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability was checked above.
-            unsafe { vert_row_avx2(r0, r1, wy, dst) };
-        } else {
-            // SAFETY: SSE2 is guaranteed on x86_64.
-            unsafe { vert_row_sse2(r0, r1, wy, dst) };
+    cfg_select! {
+        target_arch = "x86_64" => {
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability was checked above.
+                unsafe { vert_row_avx2(r0, r1, wy, dst) };
+            } else {
+                // SAFETY: SSE2 is guaranteed on x86_64.
+                unsafe { vert_row_sse2(r0, r1, wy, dst) };
+            }
         }
+        _ => vert_row_scalar(r0, r1, wy, dst),
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    vert_row_scalar(r0, r1, wy, dst);
 }
 
 #[inline]
@@ -126,36 +130,25 @@ unsafe fn horiz_row_avx2(src_row: &[u32], xs: &[AxisTap], dst: &mut [u32]) {
     use std::arch::x86_64::*;
 
     let dw = xs.len().min(dst.len());
-    debug_assert!(xs[..dw]
-        .iter()
-        .all(|&(x0, x1, _)| (x0 as usize) < src_row.len() && (x1 as usize) < src_row.len()));
-    let src_ptr = src_row.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
+    debug_assert!(
+        xs[..dw]
+            .iter()
+            .all(|&(x0, x1, _)| (x0 as usize) < src_row.len() && (x1 as usize) < src_row.len())
+    );
+    let (tap_chunks, tap_rem) = xs[..dw].as_chunks::<8>();
+    let (dst_chunks, dst_rem) = dst[..dw].as_chunks_mut::<8>();
+    // 下位 8 ビットだけ使う `_mm_setr_epi32` 用に、画素を i32 で取り出す。
+    let px = |i: u32| -> i32 {
+        // SAFETY: 関数の契約で `i < src_row.len()`。
+        unsafe { *src_row.get_unchecked(i as usize) as i32 }
+    };
     let v128 = _mm256_set1_epi16(128);
     let v256 = _mm256_set1_epi16(256);
-    let mut i = 0usize;
-    while i + 8 <= dw {
-        let t0 = *xs.get_unchecked(i);
-        let t1 = *xs.get_unchecked(i + 1);
-        let t2 = *xs.get_unchecked(i + 2);
-        let t3 = *xs.get_unchecked(i + 3);
-        let t4 = *xs.get_unchecked(i + 4);
-        let t5 = *xs.get_unchecked(i + 5);
-        let t6 = *xs.get_unchecked(i + 6);
-        let t7 = *xs.get_unchecked(i + 7);
+    for (taps, d) in tap_chunks.iter().zip(dst_chunks) {
+        let [t0, t1, t2, t3, t4, t5, t6, t7] = *taps;
 
-        let a_lo = _mm256_cvtepu8_epi16(_mm_setr_epi32(
-            *src_ptr.add(t0.0 as usize) as i32,
-            *src_ptr.add(t1.0 as usize) as i32,
-            *src_ptr.add(t2.0 as usize) as i32,
-            *src_ptr.add(t3.0 as usize) as i32,
-        ));
-        let b_lo = _mm256_cvtepu8_epi16(_mm_setr_epi32(
-            *src_ptr.add(t0.1 as usize) as i32,
-            *src_ptr.add(t1.1 as usize) as i32,
-            *src_ptr.add(t2.1 as usize) as i32,
-            *src_ptr.add(t3.1 as usize) as i32,
-        ));
+        let a_lo = _mm256_cvtepu8_epi16(_mm_setr_epi32(px(t0.0), px(t1.0), px(t2.0), px(t3.0)));
+        let b_lo = _mm256_cvtepu8_epi16(_mm_setr_epi32(px(t0.1), px(t1.1), px(t2.1), px(t3.1)));
         let w_lo = _mm256_setr_epi64x(
             (t0.2 as i64).wrapping_mul(0x0001_0001_0001_0001),
             (t1.2 as i64).wrapping_mul(0x0001_0001_0001_0001),
@@ -171,18 +164,8 @@ unsafe fn horiz_row_avx2(src_row: &[u32], xs: &[AxisTap], dst: &mut [u32]) {
             v128,
         ));
 
-        let a_hi = _mm256_cvtepu8_epi16(_mm_setr_epi32(
-            *src_ptr.add(t4.0 as usize) as i32,
-            *src_ptr.add(t5.0 as usize) as i32,
-            *src_ptr.add(t6.0 as usize) as i32,
-            *src_ptr.add(t7.0 as usize) as i32,
-        ));
-        let b_hi = _mm256_cvtepu8_epi16(_mm_setr_epi32(
-            *src_ptr.add(t4.1 as usize) as i32,
-            *src_ptr.add(t5.1 as usize) as i32,
-            *src_ptr.add(t6.1 as usize) as i32,
-            *src_ptr.add(t7.1 as usize) as i32,
-        ));
+        let a_hi = _mm256_cvtepu8_epi16(_mm_setr_epi32(px(t4.0), px(t5.0), px(t6.0), px(t7.0)));
+        let b_hi = _mm256_cvtepu8_epi16(_mm_setr_epi32(px(t4.1), px(t5.1), px(t6.1), px(t7.1)));
         let w_hi = _mm256_setr_epi64x(
             (t4.2 as i64).wrapping_mul(0x0001_0001_0001_0001),
             (t5.2 as i64).wrapping_mul(0x0001_0001_0001_0001),
@@ -199,35 +182,29 @@ unsafe fn horiz_row_avx2(src_row: &[u32], xs: &[AxisTap], dst: &mut [u32]) {
         ));
 
         let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(res_lo, res_hi));
-        _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, packed);
-        i += 8;
+        store256(d, packed);
     }
-    while i < dw {
-        let (x0, x1, wx) = xs[i];
-        dst[i] = lerp_px(src_row[x0 as usize], src_row[x1 as usize], wx);
-        i += 1;
+    for (o, &(x0, x1, wx)) in dst_rem.iter_mut().zip(tap_rem) {
+        *o = lerp_px(src_row[x0 as usize], src_row[x1 as usize], wx);
     }
 }
 
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn vert_row_avx2(r0: &[u32], r1: &[u32], wy: u32, dst: &mut [u32]) {
+fn vert_row_avx2(r0: &[u32], r1: &[u32], wy: u32, dst: &mut [u32]) {
     use std::arch::x86_64::*;
 
     let len = dst.len().min(r0.len()).min(r1.len());
+    let (dst_chunks, dst_rem) = dst[..len].as_chunks_mut::<8>();
+    let (c0, rem0) = r0[..len].as_chunks::<8>();
+    let (c1, rem1) = r1[..len].as_chunks::<8>();
     let zero = _mm256_setzero_si256();
     let v_w = _mm256_set1_epi16(wy as i16);
     let v_iw = _mm256_set1_epi16((256 - wy) as i16);
     let v128 = _mm256_set1_epi16(128);
-    let p0 = r0.as_ptr();
-    let p1 = r1.as_ptr();
-    let pd = dst.as_mut_ptr();
-    let mut i = 0usize;
-    while i + 8 <= len {
-        let va = _mm256_loadu_si256(p0.add(i) as *const __m256i);
-        let vb = _mm256_loadu_si256(p1.add(i) as *const __m256i);
+    for ((d, a), b) in dst_chunks.iter_mut().zip(c0).zip(c1) {
+        let va = load256(a);
+        let vb = load256(b);
         let a_lo = _mm256_unpacklo_epi8(va, zero);
         let a_hi = _mm256_unpackhi_epi8(va, zero);
         let b_lo = _mm256_unpacklo_epi8(vb, zero);
@@ -246,31 +223,27 @@ unsafe fn vert_row_avx2(r0: &[u32], r1: &[u32], wy: u32, dst: &mut [u32]) {
             ),
             v128,
         ));
-        _mm256_storeu_si256(pd.add(i) as *mut __m256i, _mm256_packus_epi16(lo, hi));
-        i += 8;
+        store256(d, _mm256_packus_epi16(lo, hi));
     }
-    vert_row_scalar(&r0[i..len], &r1[i..len], wy, &mut dst[i..len]);
+    vert_row_scalar(rem0, rem1, wy, dst_rem);
 }
 
-/// # Safety
-/// Caller must ensure SSE2 is available (guaranteed on x86_64).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-unsafe fn vert_row_sse2(r0: &[u32], r1: &[u32], wy: u32, dst: &mut [u32]) {
+fn vert_row_sse2(r0: &[u32], r1: &[u32], wy: u32, dst: &mut [u32]) {
     use std::arch::x86_64::*;
 
     let len = dst.len().min(r0.len()).min(r1.len());
+    let (dst_chunks, dst_rem) = dst[..len].as_chunks_mut::<4>();
+    let (c0, rem0) = r0[..len].as_chunks::<4>();
+    let (c1, rem1) = r1[..len].as_chunks::<4>();
     let zero = _mm_setzero_si128();
     let v_w = _mm_set1_epi16(wy as i16);
     let v_iw = _mm_set1_epi16((256 - wy) as i16);
     let v128 = _mm_set1_epi16(128);
-    let p0 = r0.as_ptr();
-    let p1 = r1.as_ptr();
-    let pd = dst.as_mut_ptr();
-    let mut i = 0usize;
-    while i + 4 <= len {
-        let va = _mm_loadu_si128(p0.add(i) as *const __m128i);
-        let vb = _mm_loadu_si128(p1.add(i) as *const __m128i);
+    for ((d, a), b) in dst_chunks.iter_mut().zip(c0).zip(c1) {
+        let va = load128(a);
+        let vb = load128(b);
         let a_lo = _mm_unpacklo_epi8(va, zero);
         let a_hi = _mm_unpackhi_epi8(va, zero);
         let b_lo = _mm_unpacklo_epi8(vb, zero);
@@ -283,10 +256,9 @@ unsafe fn vert_row_sse2(r0: &[u32], r1: &[u32], wy: u32, dst: &mut [u32]) {
             _mm_add_epi16(_mm_mullo_epi16(a_hi, v_iw), _mm_mullo_epi16(b_hi, v_w)),
             v128,
         ));
-        _mm_storeu_si128(pd.add(i) as *mut __m128i, _mm_packus_epi16(lo, hi));
-        i += 4;
+        store128(d, _mm_packus_epi16(lo, hi));
     }
-    vert_row_scalar(&r0[i..len], &r1[i..len], wy, &mut dst[i..len]);
+    vert_row_scalar(rem0, rem1, wy, dst_rem);
 }
 
 thread_local! {
@@ -356,7 +328,7 @@ struct Job {
 }
 
 // SAFETY: pointers in `Job` are valid for the duration of a single dispatch while
-// the caller blocks on `WaitGuard` until `remaining == 0`. Workers only read
+// the caller blocks on `wait_for_workers` until `remaining == 0`. Workers only read
 // shared immutable slices (`src`, `xs`, `ys`) and write strictly disjoint row
 // ranges within `dst_rest`.
 unsafe impl Send for Job {}
@@ -376,33 +348,35 @@ struct Shared {
     dead: AtomicBool,
 }
 
-struct FinishGuard<'a> {
-    shared: &'a Shared,
-    completed: bool,
-}
-
-impl Drop for FinishGuard<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.shared.dead.store(true, Ordering::Release);
-        }
-        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+impl Shared {
+    /// 実行中のジョブから自分の分を 1 つ減らし、最後の 1 人なら呼び出し側を起こす。
+    fn finish_one(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.remaining -= 1;
         if st.remaining == 0 {
-            self.shared.work_done.notify_one();
+            self.work_done.notify_one();
         }
     }
-}
 
-struct WaitGuard<'a>(&'a Shared);
+    /// ワーカーが panic で抜けたときだけ作動するガード（正常終了では `DropGuard::dismiss` して
+    /// `finish_one` を直接呼ぶ）。プールを死亡扱いにするので、以後の拡縮は単一スレッドへ戻る。
+    fn finish_on_unwind<'a>(&'a self) -> DropGuard<&'a Self, impl FnOnce(&'a Self)> {
+        DropGuard::new(self, |shared| {
+            shared.dead.store(true, Ordering::Release);
+            shared.finish_one();
+        })
+    }
 
-impl Drop for WaitGuard<'_> {
-    fn drop(&mut self) {
-        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        while st.remaining > 0 {
-            st = self.0.work_done.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-        st.job = None;
+    /// 全ワーカーの完了を待ち、ジョブを片付けるガード。呼び出し側の unwind でも待つ
+    /// （ワーカーが `dst` を書き終わるまで借用元を解放しないため）。
+    fn wait_for_workers<'a>(&'a self) -> DropGuard<&'a Self, impl FnOnce(&'a Self)> {
+        DropGuard::new(self, |shared| {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while st.remaining > 0 {
+                st = shared.work_done.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.job = None;
+        })
     }
 }
 
@@ -426,15 +400,12 @@ fn worker_loop(id: usize, mut last_epoch: u64, shared: Arc<Shared>) {
             // Drop guard instead of catch_unwind: zero fast-path overhead, decrements
             // `remaining` for the in-flight dispatch, and marks the pool dead so future
             // calls fall back to single-threaded scaling instead of waiting on a dead worker.
-            let mut finish = FinishGuard {
-                shared: &shared,
-                completed: false,
-            };
+            let finish = shared.finish_on_unwind();
             let y_start = (id + 1) * job.band;
             let y_end = ((id + 2) * job.band).min(job.dh);
             let rows = y_end - y_start;
             let rest_off = id * job.band * job.dw;
-            // SAFETY: caller holds `PoolCaller` lock and `WaitGuard` until all workers finish.
+            // SAFETY: caller holds `PoolCaller` lock and the `wait_for_workers` guard until all workers finish.
             // `src_len >= sw * sh`, `xs.len() == dw`, `ys.len() == dh`, and each worker writes
             // a disjoint slice `[id * band * dw .. (y_end - band) * dw)` within `dst_rest`.
             let (src, xs, ys, dst) = unsafe {
@@ -446,7 +417,8 @@ fn worker_loop(id: usize, mut last_epoch: u64, shared: Arc<Shared>) {
                 )
             };
             scale_rows(src, job.sw, xs, ys, y_start, dst);
-            finish.completed = true;
+            DropGuard::dismiss(finish);
+            shared.finish_one();
         }
     }
 }
@@ -545,7 +517,7 @@ impl PoolCaller {
             st.epoch = st.epoch.wrapping_add(1);
         }
         self.shared.work_ready.notify_all();
-        let _wait = WaitGuard(&self.shared);
+        let _wait = self.shared.wait_for_workers();
         scale_rows(src, sw, xs, ys, 0, first_band);
     }
 }
@@ -754,10 +726,7 @@ mod tests {
         caller.shared.state.lock().unwrap().remaining = 1;
         let shared = Arc::clone(&caller.shared);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _finish = FinishGuard {
-                shared: &shared,
-                completed: false,
-            };
+            let _finish = shared.finish_on_unwind();
             panic!("simulated worker panic");
         }));
         assert!(caller.shared.dead.load(Ordering::Acquire));
