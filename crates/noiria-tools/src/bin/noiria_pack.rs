@@ -1,12 +1,18 @@
-//! noiria-pack — ゲームディレクトリを NPK1 暗号化 pak にまとめる CLI。
+//! noiria-pack — ゲームディレクトリを暗号化 pak（既定 NPK2）にまとめる CLI。
 //! 使い方:
-//!   noiria-pack --game games/sample --out target/sample.pak [--key <64桁hex>] [--exclude <glob>]... [--no-default-excludes] [--no-project-excludes]
-//!                [--list] [--list-excluded] [--no-webp] [--no-flac]
+//!   noiria-pack --game games/sample --out target/sample.pak [--key <64桁hex>] [共通フラグ]
+//! 共通フラグ（`noiria-export` と同じ）:
+//!   [--exclude <glob>]... [--no-default-excludes] [--no-project-excludes] [--list] [--list-excluded]
+//!   [--preset lossless|balanced|compact] [--pak-format npk2|npk1]
+//!   [--font-subset safe|jis-l1|off] [--font-extra-chars <文字>]
+//!   [--no-nimg] [--no-webp] [--webp-effort default|high] [--jpeg-quality <1-100>]
+//!   [--no-flac] [--audio-ogg auto|off]
+//!   （共通フラグの値は `--preset=compact` のようにも書ける）
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use noiria_tools::pack::{CommonPackCli, PackOptions, pack_dir_with, print_pack_listing};
+use noiria_tools::pack::{CommonPackCli, pack_dir_with, print_pack_listing};
 
 struct Args {
     game: PathBuf,
@@ -67,10 +73,7 @@ fn main() -> Result<()> {
     };
 
     println!("pack 開始: {}", args.game.display());
-    let mut opts = PackOptions::new(args.common.webp, args.common.flac);
-    opts.exclude = args.common.exclude.clone();
-    opts.default_excludes = args.common.default_excludes;
-    opts.project_excludes = args.common.project_excludes;
+    let mut opts = args.common.pack_options();
     opts.skip_paths = vec![args.out.clone()];
     let packed = pack_dir_with(&args.game, &key, &opts)
         .with_context(|| format!("pack に失敗しました: {}", args.game.display()))?;
@@ -90,6 +93,10 @@ fn main() -> Result<()> {
     } else {
         0.0
     };
+    println!(
+        "形式: {:?}, プリセット: {:?}",
+        opts.compression.format, opts.compression.preset
+    );
     println!("エントリ数: {}", report.entry_count);
     println!(
         "codec: stored={}, deflate={}",
@@ -99,26 +106,6 @@ fn main() -> Result<()> {
     println!(
         "pak サイズ: {} バイト ({:.1}%)",
         report.total_pak_len, ratio
-    );
-    println!(
-        "webp 変換: {} 件, 削減 {} バイト{}",
-        report.webp_converted_count,
-        report.webp_bytes_saved,
-        if args.common.webp {
-            ""
-        } else {
-            "（--no-webp 指定のため変換なし）"
-        }
-    );
-    println!(
-        "flac 変換: {} 件, 削減 {} バイト{}",
-        report.flac_converted_count,
-        report.flac_bytes_saved,
-        if args.common.flac {
-            ""
-        } else {
-            "（--no-flac 指定のため変換なし）"
-        }
     );
     print_pack_listing(
         &packed.entries,

@@ -25,6 +25,7 @@ pub mod assets;
 pub mod audio;
 pub mod codec;
 pub mod compose;
+pub mod crc32;
 pub mod crypto;
 pub mod font;
 pub mod localtime;

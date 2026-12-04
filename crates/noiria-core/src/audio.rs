@@ -636,17 +636,21 @@ fn build_source(
         .to_ascii_lowercase();
 
     match ext.as_str() {
-        "wav" => {
-            let reader = game_dir.open_reader(rel)?;
-            let src = StreamingWavSource::new(reader)?;
-            ensure!(src.channels() > 0, "WAV のチャンネル数が不正: {rel}");
-            ensure!(src.sample_rate() > 0, "WAV のサンプルレートが不正: {rel}");
-            let resampled = Resampler::new(src, out_rate);
-            let converted = ChannelConverter::new(resampled, out_channels);
-            Ok((Box::new(converted), looping))
-        }
-        "ogg" | "oga" => {
-            let reader = game_dir.open_reader(rel)?;
+        "wav" | "ogg" | "oga" => {
+            let mut reader = game_dir.open_reader(rel)?;
+            // pack 時に WAV が OGG (Vorbis) へ変換されていても元のパスで参照されるので、
+            // 拡張子ではなく先頭のマジックで判別する。
+            let mut magic = [0u8; 4];
+            let is_ogg = reader.read_exact(&mut magic).is_ok() && &magic == b"OggS";
+            reader.seek(SeekFrom::Start(0))?;
+            if !is_ogg {
+                let src = StreamingWavSource::new(reader)?;
+                ensure!(src.channels() > 0, "WAV のチャンネル数が不正: {rel}");
+                ensure!(src.sample_rate() > 0, "WAV のサンプルレートが不正: {rel}");
+                let resampled = Resampler::new(src, out_rate);
+                let converted = ChannelConverter::new(resampled, out_channels);
+                return Ok((Box::new(converted), looping));
+            }
             let src = StreamingVorbisSource::new(reader)?;
             ensure!(src.channels() > 0, "OGG のチャンネル数が不正: {rel}");
             ensure!(src.sample_rate() > 0, "OGG のサンプルレートが不正: {rel}");
@@ -1404,6 +1408,24 @@ mod tests {
             source.next_sample().is_some(),
             "デコード結果からサンプルが取り出せない"
         );
+    }
+
+    /// pack 時に WAV を OGG へ変換した資産は元の `.wav` パスのまま参照される。
+    #[test]
+    fn build_source_sniffs_ogg_content_behind_wav_extension() {
+        let src = vectors_dir().join("mono1_a_boy2.ogg");
+        if !src.exists() {
+            eprintln!("skip: テストベクタが見つかりません: {}", src.display());
+            return;
+        }
+        let dir = temp_path("ogg-as-wav");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&src, dir.join("bgm.wav")).unwrap();
+        let game_dir = GameDir::for_test(dir.clone());
+        let (mut source, _) = build_source(&game_dir, "bgm.wav", false, 2, 48000).unwrap();
+        assert_eq!(source.channels(), 2);
+        assert!(source.next_sample().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

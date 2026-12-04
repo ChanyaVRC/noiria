@@ -2,8 +2,14 @@
 //! 使い方:
 //!   noiria-export --game games/sample --out target/export
 //!                  [--targets windows,linux] [--bin-windows <exe>] [--bin-linux <bin>]
-//!                  [--exe-name <name>] [--no-webp] [--no-flac] [--skip-missing-targets]
-//!                  [--exclude <glob>]... [--no-default-excludes] [--no-project-excludes] [--list] [--list-excluded]
+//!                  [--exe-name <name>] [--skip-missing-targets] [共通フラグ]
+//! 共通フラグ（`noiria-pack` と同じ）:
+//!   [--exclude <glob>]... [--no-default-excludes] [--no-project-excludes] [--list] [--list-excluded]
+//!   [--preset lossless|balanced|compact] [--pak-format npk2|npk1]
+//!   [--font-subset safe|jis-l1|off] [--font-extra-chars <文字>]
+//!   [--no-nimg] [--no-webp] [--webp-effort default|high] [--jpeg-quality <1-100>]
+//!   [--no-flac] [--audio-ogg auto|off]
+//!   （共通フラグの値は `--preset=compact` のようにも書ける）
 
 use std::path::PathBuf;
 
@@ -101,8 +107,7 @@ fn main() -> Result<()> {
         bin_windows: args.bin_windows,
         bin_linux: args.bin_linux,
         exe_name: args.exe_name,
-        webp: args.common.webp,
-        flac: args.common.flac,
+        compression: args.common.compression.clone(),
         exclude: args.common.exclude,
         default_excludes: args.common.default_excludes,
         project_excludes: args.common.project_excludes,
@@ -135,14 +140,6 @@ fn main() -> Result<()> {
     println!(
         "pack: エントリ数 {}, 元サイズ {} バイト, pak サイズ {} バイト",
         report.pack_entry_count, report.pack_total_plain_len, report.pack_total_pak_len
-    );
-    println!(
-        "webp 変換: {} 件, 削減 {} バイト",
-        report.webp_converted_count, report.webp_bytes_saved
-    );
-    println!(
-        "flac 変換: {} 件, 削減 {} バイト",
-        report.flac_converted_count, report.flac_bytes_saved
     );
     print_pack_listing(
         &report.pack_entries,

@@ -46,9 +46,9 @@ V8 側は `#[op2]` の薄いラッパ、tsint 側は `globalThis.Deno.core.ops` 
 | --- | --- |
 | `scene` / `compose` / `pixmap` / `scale` / `transition` | レイヤ構成、CPU 合成（x86_64 は AVX2/SSE2/SSSE3 SIMD、スカラー実装とビット完全一致）、バイリニア拡縮、トランジション |
 | `text` / `font` / `uiraster` | 自作レイアウト（日本語禁則）、TTF パーサ + スキャンライン AA ラスタライザ、UI 部品（角丸矩形など）のラスタライズ |
-| `codec` | PNG / JPEG / WAV / OGG(Vorbis) / AVI(MJPEG) / VP9(IVF) デコード、PNG・DEFLATE エンコード、FLAC 風 wav-flac、WebP、Windows の Media Foundation 動画 |
+| `codec` | PNG / JPEG / NIMG / WAV / OGG(Vorbis) / AVI(MJPEG) / VP9(IVF) デコード、PNG・NIMG・DEFLATE エンコード、FLAC 風 wav-flac、WebP、Windows の Media Foundation 動画 |
 | `audio` / `mixer` / `wasapi_out` / `alsa_out` | 音声コマンドスレッド、純 Rust ミキサ、OS 出力層 |
-| `assets` / `pak` / `crypto` | ゲームディレクトリ抽象 `GameDir`、暗号化 pak（NPK1）、ChaCha20 |
+| `assets` / `pak` / `crypto` | ゲームディレクトリ抽象 `GameDir`、暗号化 pak（NPK2 / NPK1）、AES-256-CTR / ChaCha20 |
 | `savedata` | セーブデータの保存場所解決と入出力 |
 
 ## スレッドモデル
@@ -114,16 +114,19 @@ ops 呼び出し列比較（`script/tag_harness.rs` が同じ `.ks` 断片を両
 
 ## 画像と pak
 
-- **画像**: PNG（8bit 非インターレース）・ベースライン JPEG を自作デコーダで、WebP（VP8L ロスレス / lossy）を `codec/webp.rs`（`image-webp` を 1 モジュールに隔離）で読む。形式は拡張子ではなくマジックバイトで判定し、非対応形式は明確なエラーを返す。PNG エンコード（スクリーンショット/セーブサムネイル用）は IHDR/IDAT(zlib)/IEND と CRC32 を自作している。
-- **`GameDir`**（`assets.rs`）: すべてのゲーム資産（画像/フォント/音声/動画/スクリプトモジュール）の読み込みはこの 1 点に集約する。`Backend::Dir`（実ディレクトリ）と `Backend::Pak`（NPK1 pak）の 2 種類があり、パスジェイル（`..`・絶対パス・ドライブレターの拒否）は両方で共通。
-- **NPK1 pak**（`pak.rs`）: ChaCha20（RFC 8439）でエントリ本体とインデックス（ファイル名一覧）を暗号化する。脅威モデルは「エクスプローラで素材を気軽に抜き出す」程度の抑止で、MAC は持たず、整合性は各エントリの CRC32（展開後の平文）で確認する。ファイルレイアウトの詳細は `pak.rs` の冒頭ドキュメントを参照。
-  - ヘッダは `key_check`（`ChaCha20(key, nonce=0, counter=0)` の先頭 8 バイト）を持ち、鍵違いは復号を試みずに即エラーにする。
+- **画像**: PNG（8bit 非インターレース）・ベースライン JPEG・NIMG を自作デコーダで、WebP（VP8L ロスレス / lossy）を `codec/webp.rs`（`image-webp` を 1 モジュールに隔離）で読む。形式は拡張子ではなくマジックバイトで判定し、非対応形式は明確なエラーを返す。PNG エンコード（スクリーンショット/セーブサムネイル用）は IHDR/IDAT(zlib)/IEND と CRC32 を自作している。
+  - **NIMG**（`codec/nimg.rs`）: pack が `.png` の代わりに格納する自作のロスレス画像形式。subtract-green → 32px タイルごとの予測（Sub/Up/Avg/Paeth/MED）→ 残差を 19 コンテキストの rANS で符号化し、画像を最大 64 本の横帯（strip）に分けて独立に符号化する。26 万画素以上かつ複数帯なら帯ごとに並列デコードする。壊れた入力は `Err` を返す（各帯の終端状態とストリーム長まで検査する）。
+- **SIMD**: x86_64 では実行時に CPU 機能を検出し、AES-NI（AES-256-CTR）・AVX2（ChaCha20 の 8 ブロック並列、JPEG の IDCT と YCbCr→RGB 変換）・PCLMULQDQ（CRC32）を使う。どれもスカラー実装と出力がビット単位で一致し（差分テストで確認）、機能が無い CPU や x86_64 以外ではスカラー実装に戻る。
+- **`GameDir`**（`assets.rs`）: すべてのゲーム資産（画像/フォント/音声/動画/スクリプトモジュール）の読み込みはこの 1 点に集約する。`Backend::Dir`（実ディレクトリ）と `Backend::Pak`（NPK2 / NPK1 pak）の 2 種類があり、パスジェイル（`..`・絶対パス・ドライブレターの拒否）は両方で共通。
+- **pak**（`pak.rs`）: エントリ本体とインデックス（ファイル名一覧）を暗号化する。書き出しの既定は NPK2（AES-256-CTR）、旧形式 NPK1（ChaCha20, RFC 8439）も書き出せる（`noiria-pack --pak-format npk1`）。両形式はレイアウトが同じで暗号だけが異なり、`Pak::open` / `Pak::open_file` はマジックで判別してどちらも読む。脅威モデルは「エクスプローラで素材を気軽に抜き出す」程度の抑止で、MAC は持たず、整合性は各エントリの CRC32（展開後の平文）で確認する。ファイルレイアウトの詳細は `pak.rs` の冒頭ドキュメントを参照。
+  - nonce はマジック 4 バイト + `entry_id`（LE 8 バイト）。カウンタはエントリ内オフセットから直接求まるので、任意位置から復号を始められる。
+  - ヘッダは `key_check`（nonce 全ゼロ・オフセット 0 のキーストリームの先頭 8 バイト）を持ち、鍵違いは復号を試みずに即エラーにする。
   - コーデックは `0`=stored / `1`=生 DEFLATE / `2`=wav-flac。`png jpg jpeg ogg avi ivf mp4 webp` は無条件で stored、それ以外は DEFLATE を試して縮まなければ stored。
   - `PakEntryReader`（`Read + Seek`）は stored エントリだけに対応する（DEFLATE ストリームは任意位置から再開できないため）。動画コンテナは常に stored にする。
   - pak のオープンはヘッダと暗号化インデックスだけを読み、エントリ実体は位置指定 I/O（Windows `seek_read` / Unix `read_at`）で都度取得する（file-backed）。pak 全体を RAM に常駐させない。
   - 鍵は ① 実行ファイルの `KEY_SLOT`（`noiria-export` がバイナリパッチする）② 環境変数 `NOIRIA_PAK_KEY`（64 桁 hex）③ 開発用の固定鍵、の順で解決する。開発用固定鍵は公開情報で秘密ではない。
 - **wav-flac**（pak 内の透過コーデック）: 16bit PCM / 1-2ch の WAV を FLAC 風サブセット（fixed predictor 0-4 + LPC 1-8 + Rice 符号。本家 FLAC とのビットストリーム互換はない）で可逆圧縮する。読み込み時に元の WAV バイト列を完全復元するため、エンジンの WAV 経路とシナリオ側の `.wav` 参照は変わらない。エンコーダ（`noiria-tools/src/flac_enc.rs`）とデコーダ（`noiria-core/src/codec/flac_subset.rs`）は、対称な実装が round-trip のバグを隠さないよう別クレートで独立に実装している。
-- **WebP 変換**: `noiria-pack` / `noiria-export` は `.png` を WebP ロスレスへ変換し、元の PNG より小さい場合だけ採用する（パス・拡張子は `.png` のまま）。変換前にデコードし直して元と一致を確認し、不一致なら無変換にする。
+- **pack 時の変換**（`noiria-tools/src/pack.rs`）: `--preset lossless|balanced|compact` に従い、`.png` を NIMG / WebP（`webp_fast.rs`: デコーダの高速経路だけを通るサブセット VP8L）/ 4:4:4 JPEG、`.wav` を wav-flac / OGG Vorbis、`.ttf` をサブセット（`font_subset.rs`）へ変換する。パス・拡張子は元のままで、エンジンはマジックバイトで判別する（OGG を `.wav` のパスで格納しても `audio.rs` が `OggS` を見て Vorbis として再生する）。どの候補もエンジンのデコーダで検証し、元より小さい場合だけ採用する。変換はエントリごとに全コアで並列に行い、出力は並列度によらず同じ。詳細は [`distribution.md`](distribution.md) を参照。
 
 ## セーブデータ
 

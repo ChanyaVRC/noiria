@@ -4,7 +4,7 @@
 //!
 //! すべてのゲーム資産読込（画像/フォント/音声/動画/V8・tsint モジュール）はこの
 //! `GameDir` の 1 点に集約する。内部は `Backend` enum で抽象化されており、
-//! `Backend::Dir`（実ディレクトリ）と `Backend::Pak`（W6 で追加した NPK1 暗号化 pak、
+//! `Backend::Dir`（実ディレクトリ）と `Backend::Pak`（暗号化 pak（NPK2 / NPK1）、
 //! `crate::pak`）の 2 種類がある（呼び出し側から絶対パスの受け渡しを撲滅するのが
 //! 狙い）。
 
@@ -104,7 +104,7 @@ pub struct GameConfig {
 }
 
 /// ゲーム資産の実体を保持する場所。`Dir` は従来通りの実ディレクトリ、`Pak` は
-/// W6 で追加した NPK1 暗号化 pak（`crate::pak::Pak`）。`GameDir` の公開 API は
+/// 暗号化 pak（NPK2 / NPK1、`crate::pak::Pak`）。`GameDir` の公開 API は
 /// 両方の分岐で共通のまま（呼び出し側は Backend の違いを意識しない）。
 enum Backend {
     Dir(PathBuf),
@@ -201,7 +201,7 @@ fn warn_on_case_mismatch(root: &Path, rel: &str, path: &Path) {
 }
 
 impl GameDir {
-    /// `root` がディレクトリなら従来通り `Backend::Dir` として開く。ファイル（NPK1 pak
+    /// `root` がディレクトリなら従来通り `Backend::Dir` として開く。ファイル（pak
     /// 想定）なら `Backend::Pak` として開く: 鍵は `pak::resolve_engine_key()`
     /// （`KEY_SLOT` パッチ → `NOIRIA_PAK_KEY` 環境変数 → 開発用固定鍵の優先順）で解決し、
     /// 誤った鍵は `Pak::open_file` がここで明確なエラーとして返す。
@@ -365,29 +365,41 @@ impl GameDir {
         }
     }
 
-    /// 画像を読み込みプリマルチプライ済み Pixmap にする。
+    /// 画像を読み込みプリマルチプライ済み Pixmap にする。NIMG は straight RGBA を経由せず
+    /// Pixmap へ直接（大きい画像はストリップ並列で）復号する。
     pub fn load_image(&self, rel: &str) -> Result<Pixmap> {
-        let (w, h, rgba) = self.load_image_rgba(rel)?;
+        let (bytes, label) = self.read_image_bytes(rel)?;
+        if crate::codec::nimg::is_nimg(&bytes) {
+            return crate::codec::nimg::decode_pixmap(&bytes)
+                .with_context(|| format!("NIMG のデコードに失敗しました: {label}"));
+        }
+        let (w, h, rgba) = decode_image_bytes(&bytes, &label)?;
         Ok(Pixmap::from_rgba_straight_owned(w, h, rgba))
     }
 
     /// straight RGBA で読み込む。PNG (8bit 非インターレース)・JPEG (ベースライン)・
-    /// WebP は対応、それ以外は明確なエラーを返す。デコードロジック自体
-    /// (`decode_image_bytes`) は `Backend::Dir`/`Backend::Pak` で共通（W6 で切り出した）。
+    /// WebP・NIMG は対応、それ以外は明確なエラーを返す。デコードロジック自体
+    /// (`decode_image_bytes`) は `Backend::Dir`/`Backend::Pak` で共通。
     pub fn load_image_rgba(&self, rel: &str) -> Result<(u32, u32, Vec<u8>)> {
+        let (bytes, label) = self.read_image_bytes(rel)?;
+        decode_image_bytes(&bytes, &label)
+    }
+
+    /// 画像ファイルのバイト列と、エラーメッセージ用のラベル（実パスまたは pak 内パス）。
+    fn read_image_bytes(&self, rel: &str) -> Result<(Vec<u8>, String)> {
         match self.backend.as_ref() {
             Backend::Dir(_) => {
                 let path = self.resolve(rel)?;
                 let bytes = fs::read(&path)
                     .with_context(|| format!("画像が読めません: {}", path.display()))?;
-                decode_image_bytes(&bytes, &path.display().to_string())
+                Ok((bytes, path.display().to_string()))
             }
             Backend::Pak { pak, .. } => {
                 let key = pak_key(rel)?;
                 let bytes = pak
                     .read(&key)
                     .with_context(|| format!("画像が読めません: {rel}"))?;
-                decode_image_bytes(&bytes, rel)
+                Ok((bytes, rel.to_string()))
             }
         }
     }
@@ -463,7 +475,11 @@ fn decode_image_bytes(bytes: &[u8], label: &str) -> Result<(u32, u32, Vec<u8>)> 
             .with_context(|| format!("WebP のデコードに失敗しました: {label}"))?;
         return Ok((width, height, rgba));
     }
-    bail!("非対応の画像形式です (PNG・JPEG・WebP のみ対応): {label}");
+    if crate::codec::nimg::is_nimg(bytes) {
+        return crate::codec::nimg::decode_rgba(bytes)
+            .with_context(|| format!("NIMG のデコードに失敗しました: {label}"));
+    }
+    bail!("非対応の画像形式です (PNG・JPEG・WebP・NIMG のみ対応): {label}");
 }
 
 /// Pixmap を PNG として保存する（スクリーンショット/サムネイル用）。
@@ -567,6 +583,32 @@ mod tests {
         let (w, h, decoded) = decode_image_bytes(&webp, "bg/room.png").unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(decoded, rgba);
+    }
+
+    #[test]
+    fn nimg_is_sniffed_by_magic_and_loads_straight_and_premultiplied() {
+        let rgba = vec![1u8, 2, 3, 255, 4, 5, 6, 128, 7, 8, 9, 0, 10, 11, 12, 255];
+        let nimg = crate::codec::nimg::encode(2, 2, &rgba, 1).unwrap();
+        let (w, h, decoded) = decode_image_bytes(&nimg, "bg/room.png").unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, rgba);
+
+        let root = std::env::temp_dir().join(format!(
+            "noiria_nimg_load_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("bg")).unwrap();
+        fs::write(root.join("bg/room.png"), &nimg).unwrap();
+        let dir = GameDir::for_test(root.clone());
+        assert_eq!(
+            dir.load_image("bg/room.png").unwrap(),
+            Pixmap::from_rgba_straight(2, 2, &rgba)
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -444,7 +444,7 @@ fn write_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(ctype);
     out.extend_from_slice(data);
-    let crc = crc32_update(crc32_update(0xFFFF_FFFF, ctype), data) ^ 0xFFFF_FFFF;
+    let crc = crate::crc32::crc32_update(crate::crc32::crc32(ctype), data);
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
@@ -471,60 +471,6 @@ fn zlib_compress_stored(data: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(&super::inflate::adler32(data).to_be_bytes());
     out
-}
-
-/// slice-by-4 用 CRC32 テーブル (ITU-T V.42 反転多項式 0xEDB88320)。
-const CRC32_TABLES: [[u32; 256]; 4] = {
-    let mut t = [[0u32; 256]; 4];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                (c >> 1) ^ 0xEDB8_8320
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        t[0][i] = c;
-        i += 1;
-    }
-    let mut j = 1usize;
-    while j < 4 {
-        let mut i = 0usize;
-        while i < 256 {
-            let prev = t[j - 1][i];
-            t[j][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
-            i += 1;
-        }
-        j += 1;
-    }
-    t
-};
-
-fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    let (chunks, rem) = data.as_chunks::<4>();
-    for &b in chunks {
-        crc ^= u32::from_le_bytes(b);
-        crc = CRC32_TABLES[3][(crc & 0xFF) as usize]
-            ^ CRC32_TABLES[2][((crc >> 8) & 0xFF) as usize]
-            ^ CRC32_TABLES[1][((crc >> 16) & 0xFF) as usize]
-            ^ CRC32_TABLES[0][(crc >> 24) as usize];
-    }
-    for &byte in rem {
-        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ byte as u32) & 0xFF) as usize];
-    }
-    crc
-}
-
-/// PNG チャンクの CRC32 (ITU-T V.42 多項式、反転版 0xEDB88320)。
-/// Ogg で使う CRC32 (`ogg.rs`) とは多項式が異なるため共用しない。
-/// W6: `pak.rs` の NPK1 エントリ整合性チェックが同じ多項式 (zip/PNG 系) を必要とするため
-/// `pub(crate)` にしてここから再利用している（テスト済みの実装を重複させないため）。
-pub(crate) fn crc32(data: &[u8]) -> u32 {
-    crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
 }
 
 #[cfg(test)]
