@@ -489,7 +489,7 @@ fn parse_tables(data: &[u8]) -> Result<Vec<Table>> {
         let mut next_sym = 0u32;
         let mut start = 0u32;
         for _ in 0..nnz {
-            let s = next_sym + br.gamma()? - 1;
+            let s = next_sym.saturating_add(br.gamma()? - 1);
             ensure!(s < 256, "NIMG: 頻度表の記号が範囲外です");
             let f = br.gamma()?;
             ensure!(f <= PROB_SCALE - start, "NIMG: 頻度の合計が範囲外です");
@@ -1071,6 +1071,47 @@ mod tests {
         bw.gamma(300);
         bw.gamma(PROB_SCALE);
         assert!(parse_tables(&bw.finish()).is_err());
+    }
+
+    #[test]
+    fn symbol_delta_overflow_is_an_error() {
+        // 文脈 0 に頻度 1 の記号を `prefix` 個置き、続く記号の差分を `delta` にした表（他の文脈は空）。
+        let tables = |prefix: u32, delta: u32| {
+            let mut bw = BitWriter {
+                out: Vec::new(),
+                acc: 0,
+                n: 0,
+            };
+            bw.gamma(prefix + 2);
+            for _ in 0..prefix {
+                bw.gamma(1);
+                bw.gamma(1);
+            }
+            bw.gamma(delta);
+            bw.gamma(PROB_SCALE - prefix);
+            for _ in 1..NCTX {
+                bw.gamma(1);
+            }
+            bw.finish()
+        };
+        let enc = sample();
+        let tile = 1usize << enc[14];
+        let ntiles = 37usize.div_ceil(tile) * 29usize.div_ceil(tile);
+        let at = HEADER_LEN + 4 * enc[15] as usize + ntiles.div_ceil(2);
+        let old_len = u32::from_le_bytes(enc[16..20].try_into().unwrap()) as usize;
+        for prefix in 0..=2 {
+            assert!(parse_tables(&tables(prefix, 1)).is_ok(), "prefix={prefix}");
+            // next_sym + u32::MAX - 1 は u32 を溢れる（release では 0 に巻き戻って記号 0 を上書きしていた）。
+            let bad = tables(prefix, u32::MAX);
+            let mut e = enc[..at].to_vec();
+            e.extend_from_slice(&bad);
+            e.extend_from_slice(&enc[at + old_len..]);
+            e[16..20].copy_from_slice(&(bad.len() as u32).to_le_bytes());
+            for err in [decode_rgba(&e).err(), decode_pixmap(&e).err()] {
+                let err = err.unwrap_or_else(|| panic!("prefix={prefix}: Err になりません"));
+                assert!(err.to_string().contains("範囲外"), "prefix={prefix}: {err}");
+            }
+        }
     }
 
     #[test]
