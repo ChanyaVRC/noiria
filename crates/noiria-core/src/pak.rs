@@ -1423,7 +1423,7 @@ mod tests {
     fn default_build_is_npk2_with_aes_ctr_key_check_and_entry_nonces() {
         let key = test_key();
         let (bytes, _) = build(sample_entries(), &key);
-        assert_eq!(&bytes[0..6], b"NPK2 ");
+        assert_eq!(&bytes[0..6], b"NPK2\x02\x00");
         let mut check = [0u8; 8];
         crate::crypto::aes::apply_keystream(&key, &[0u8; 12], 0, &mut check);
         assert_eq!(bytes[8..16], check);
@@ -1432,7 +1432,7 @@ mod tests {
         assert_eq!(pak.codec_of("game.json"), Some(CODEC_STORED));
         let plain = br#"{"title":"t"}"#;
         let mut first = bytes[HEADER_LEN..HEADER_LEN + plain.len()].to_vec();
-        let nonce = *b"NPK2        ";
+        let nonce = *b"NPK2\x00\x00\x00\x00\x00\x00\x00\x00";
         crate::crypto::aes::apply_keystream(&key, &nonce, 0, &mut first);
         assert_eq!(first, plain);
     }
@@ -1452,7 +1452,7 @@ mod tests {
 
         // NPK1 に付け替えると ChaCha20 として鍵検査され、別の暗号の pak は開けない。
         let mut relabeled = bytes;
-        relabeled[0..6].copy_from_slice(b"NPK1 ");
+        relabeled[0..6].copy_from_slice(b"NPK1\x01\x00");
         let err = Pak::open(relabeled, &key).err().unwrap();
         assert!(format!("{err:#}").contains("鍵が違います"), "{err:#}");
 
