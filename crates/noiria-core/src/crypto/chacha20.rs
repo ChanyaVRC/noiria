@@ -3,6 +3,9 @@
 //! nonce は 12 バイト・カウンタは 32bit LE という RFC 8439 形式（Bernstein 原案の
 //! 8 バイト nonce/64bit カウンタ形式ではない）。`pak.rs` の NPK1 暗号化 pak が使う。
 //! XOR ベースのストリーム暗号なので暗号化と復号は同一演算 (`apply_keystream`) で行える。
+//!
+//! x86_64 で AVX2 が使えれば、ブロック境界に揃った 512 バイト（8 ブロック）単位を
+//! 8 ブロック並列の AVX2 カーネルで処理する。出力はスカラー版とビット単位で同一。
 
 const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]; // "expand 32-byte k"
 
@@ -114,6 +117,17 @@ pub fn block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
 /// カウンタは 32bit なので、扱えるストリーム長は `byte_offset` 起点から最大
 /// 2^32 ブロック（256GiB）。ゲームアセット用途では十分。
 pub fn apply_keystream(key: &[u8; 32], nonce: &[u8; 12], byte_offset: u64, data: &mut [u8]) {
+    apply_keystream_impl(key, nonce, byte_offset, data, true);
+}
+
+/// `allow_simd` が false ならスカラー経路だけを使う（SIMD 経路との差分テスト用）。
+fn apply_keystream_impl(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    byte_offset: u64,
+    data: &mut [u8],
+    allow_simd: bool,
+) {
     if data.is_empty() {
         return;
     }
@@ -132,6 +146,17 @@ pub fn apply_keystream(key: &[u8; 32], nonce: &[u8; 12], byte_offset: u64, data:
         counter = counter.wrapping_add(1);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if allow_simd && data.len() - pos >= 512 && is_x86_feature_detected!("avx2") {
+        let (groups, _) = data[pos..].as_chunks_mut::<512>();
+        let n = groups.len() * 512;
+        // SAFETY: AVX2 の有無を直前で確認した。
+        counter = unsafe { avx2::xor_8_blocks(&base, counter, groups) };
+        pos += n;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = allow_simd;
+
     let (chunks, rest) = data[pos..].as_chunks_mut::<64>();
     for chunk in chunks {
         let rows = block_rows(&base, counter);
@@ -147,6 +172,121 @@ pub fn apply_keystream(key: &[u8; 32], nonce: &[u8; 12], byte_offset: u64, data:
         for (d, &k) in rest.iter_mut().zip(&ks) {
             *d ^= k;
         }
+    }
+}
+
+/// 8 ブロックを AVX2 の 8 レーンへ割り当てる（ベクトル `v[i]` = 8 ブロックぶんの状態語 `i`）。
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::*;
+
+    use crate::x86::{load256, store256};
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn rotl<const L: i32, const R: i32>(v: __m256i) -> __m256i {
+        _mm256_or_si256(_mm256_slli_epi32::<L>(v), _mm256_srli_epi32::<R>(v))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn quarter_round(
+        v: &mut [__m256i; 16],
+        [a, b, c, d]: [usize; 4],
+        rot16: __m256i,
+        rot8: __m256i,
+    ) {
+        v[a] = _mm256_add_epi32(v[a], v[b]);
+        v[d] = _mm256_shuffle_epi8(_mm256_xor_si256(v[d], v[a]), rot16);
+        v[c] = _mm256_add_epi32(v[c], v[d]);
+        v[b] = rotl::<12, 20>(_mm256_xor_si256(v[b], v[c]));
+        v[a] = _mm256_add_epi32(v[a], v[b]);
+        v[d] = _mm256_shuffle_epi8(_mm256_xor_si256(v[d], v[a]), rot8);
+        v[c] = _mm256_add_epi32(v[c], v[d]);
+        v[b] = rotl::<7, 25>(_mm256_xor_si256(v[b], v[c]));
+    }
+
+    /// `r[i]` = 8 ブロックぶんの状態語 `i` を、`out[j]` = ブロック `j` の状態語 8 個へ転置する。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn transpose8(r: &[__m256i]) -> [__m256i; 8] {
+        let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
+        let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
+        let t2 = _mm256_unpacklo_epi32(r[2], r[3]);
+        let t3 = _mm256_unpackhi_epi32(r[2], r[3]);
+        let t4 = _mm256_unpacklo_epi32(r[4], r[5]);
+        let t5 = _mm256_unpackhi_epi32(r[4], r[5]);
+        let t6 = _mm256_unpacklo_epi32(r[6], r[7]);
+        let t7 = _mm256_unpackhi_epi32(r[6], r[7]);
+        let u0 = _mm256_unpacklo_epi64(t0, t2);
+        let u1 = _mm256_unpackhi_epi64(t0, t2);
+        let u2 = _mm256_unpacklo_epi64(t1, t3);
+        let u3 = _mm256_unpackhi_epi64(t1, t3);
+        let u4 = _mm256_unpacklo_epi64(t4, t6);
+        let u5 = _mm256_unpackhi_epi64(t4, t6);
+        let u6 = _mm256_unpacklo_epi64(t5, t7);
+        let u7 = _mm256_unpackhi_epi64(t5, t7);
+        [
+            _mm256_permute2x128_si256::<0x20>(u0, u4),
+            _mm256_permute2x128_si256::<0x20>(u1, u5),
+            _mm256_permute2x128_si256::<0x20>(u2, u6),
+            _mm256_permute2x128_si256::<0x20>(u3, u7),
+            _mm256_permute2x128_si256::<0x31>(u0, u4),
+            _mm256_permute2x128_si256::<0x31>(u1, u5),
+            _mm256_permute2x128_si256::<0x31>(u2, u6),
+            _mm256_permute2x128_si256::<0x31>(u3, u7),
+        ]
+    }
+
+    /// `groups` の各 512 バイトへ、カウンタ `counter` から始まる 8 ブロックぶんの
+    /// キーストリームを XOR する。戻り値は次に使うカウンタ。
+    #[target_feature(enable = "avx2")]
+    pub(super) fn xor_8_blocks(
+        base: &[[u32; 4]; 4],
+        mut counter: u32,
+        groups: &mut [[u8; 512]],
+    ) -> u32 {
+        let mut s = [_mm256_setzero_si256(); 16];
+        for (i, w) in base.as_flattened().iter().enumerate() {
+            s[i] = _mm256_set1_epi32(*w as i32);
+        }
+        let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        let rot16 = _mm256_setr_epi8(
+            2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11,
+            8, 9, 14, 15, 12, 13,
+        );
+        let rot8 = _mm256_setr_epi8(
+            3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14, 3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9,
+            10, 15, 12, 13, 14,
+        );
+        for group in groups {
+            s[12] = _mm256_add_epi32(_mm256_set1_epi32(counter as i32), lanes);
+            let mut v = s;
+            for _ in 0..10 {
+                quarter_round(&mut v, [0, 4, 8, 12], rot16, rot8);
+                quarter_round(&mut v, [1, 5, 9, 13], rot16, rot8);
+                quarter_round(&mut v, [2, 6, 10, 14], rot16, rot8);
+                quarter_round(&mut v, [3, 7, 11, 15], rot16, rot8);
+                quarter_round(&mut v, [0, 5, 10, 15], rot16, rot8);
+                quarter_round(&mut v, [1, 6, 11, 12], rot16, rot8);
+                quarter_round(&mut v, [2, 7, 8, 13], rot16, rot8);
+                quarter_round(&mut v, [3, 4, 9, 14], rot16, rot8);
+            }
+            for (vi, si) in v.iter_mut().zip(&s) {
+                *vi = _mm256_add_epi32(*vi, *si);
+            }
+            let lo = transpose8(&v[..8]);
+            let hi = transpose8(&v[8..]);
+            let (halves, _) = group.as_chunks_mut::<32>();
+            for (b, pair) in halves.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let x0 = _mm256_xor_si256(load256(&pair[0]), lo[b]);
+                let x1 = _mm256_xor_si256(load256(&pair[1]), hi[b]);
+                store256(&mut pair[0], x0);
+                store256(&mut pair[1], x1);
+            }
+            counter = counter.wrapping_add(8);
+        }
+        counter
     }
 }
 
@@ -272,5 +412,80 @@ mod tests {
         assert_ne!(buf.as_slice(), &plain[..]);
         apply_keystream(&key, &nonce, 0, &mut buf);
         assert_eq!(buf.as_slice(), &plain[..]);
+    }
+
+    fn lcg_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (s >> 33) as u8
+            })
+            .collect()
+    }
+
+    /// SIMD 経路（有効な CPU なら AVX2）とスカラー経路がビット単位で一致すること。
+    /// 長さ・開始オフセット（ブロック非境界を含む）・分割読みを網羅する。
+    #[test]
+    fn dispatched_path_matches_scalar_for_edge_lengths_and_offsets() {
+        let key: [u8; 32] = lcg_bytes(32, 99).try_into().unwrap();
+        let nonce: [u8; 12] = lcg_bytes(12, 77).try_into().unwrap();
+        for len in [
+            0usize,
+            1,
+            63,
+            64,
+            65,
+            511,
+            512,
+            513,
+            1023,
+            1024,
+            4097,
+            1 << 20,
+        ] {
+            let src = lcg_bytes(len, 3 + len as u64);
+            for offset in [0u64, 1, 63, 64, 100, 511, 512, 4096 + 7] {
+                let mut fast = src.clone();
+                let mut slow = src.clone();
+                apply_keystream(&key, &nonce, offset, &mut fast);
+                apply_keystream_impl(&key, &nonce, offset, &mut slow, false);
+                assert_eq!(fast, slow, "len={len} offset={offset}");
+            }
+        }
+    }
+
+    /// `PakEntryReader` のように任意位置で分割して読んでも、一括適用と同じになること。
+    #[test]
+    fn split_reads_at_arbitrary_offsets_match_single_call() {
+        let key = [0x5Au8; 32];
+        let nonce = [0xA5u8; 12];
+        let data = lcg_bytes(70_000, 11);
+        let mut whole = data.clone();
+        apply_keystream_impl(&key, &nonce, 0, &mut whole, false);
+        for step in [1usize, 17, 63, 64, 65, 511, 512, 513, 4096, 10_007] {
+            let mut split = data.clone();
+            let mut pos = 0usize;
+            while pos < split.len() {
+                let end = (pos + step).min(split.len());
+                apply_keystream(&key, &nonce, pos as u64, &mut split[pos..end]);
+                pos = end;
+            }
+            assert_eq!(split, whole, "step={step}");
+        }
+    }
+
+    /// 8 ブロックの途中でカウンタが 2^32 を跨いでも、スカラー版と同じく wrap すること。
+    #[test]
+    fn counter_wraparound_matches_scalar() {
+        let key = [1u8; 32];
+        let nonce = [2u8; 12];
+        let offset = (u32::MAX as u64 - 3) * 64;
+        let src = lcg_bytes(2048, 5);
+        let mut fast = src.clone();
+        let mut slow = src;
+        apply_keystream(&key, &nonce, offset, &mut fast);
+        apply_keystream_impl(&key, &nonce, offset, &mut slow, false);
+        assert_eq!(fast, slow);
     }
 }

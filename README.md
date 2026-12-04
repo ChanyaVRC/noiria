@@ -15,7 +15,7 @@
 - **KAG 風タグ + TypeScript**: KAG3 タグ 161 種のうち 151 種に対応（残り 10 種は対象外）。ゲームロジックは TypeScript で書ける。
 - **2 つのスクリプトエンジン**: V8（`deno_core`）と、自作の軽量インタプリタ `tsint`。配布ビルドは `tsint` だけで動く。
 - **フル HD 対応**: 1280×720 を基準に、1920×1080 などでも UI が解像度に比例して拡縮する。
-- **内蔵デコーダ**: PNG / JPEG / WAV / OGG(Vorbis) / AVI(MJPEG) / VP9(IVF)。WebP も読める。Windows は H.264/MP4 を OS の Media Foundation で再生する。
+- **内蔵デコーダ**: PNG / JPEG / NIMG / WAV / OGG(Vorbis) / AVI(MJPEG) / VP9(IVF)。WebP も読める。Windows は H.264/MP4 を OS の Media Foundation で再生する。
 - **配布ツール**: `noiria-pack`（暗号化 pak 作成）と `noiria-export`（Windows / Linux 向けの配布物一式を生成）。
 - **ヘッドレス自動テスト**: 窓も音も出さずにシナリオを進めて PNG を出力できる。実行ごと・エンジン間でバイト一致する決定論的な動作。
 - **プレイヤー向け UI**: セーブ/ロード/設定メニュー、バックログ、オート/スキップ、市販 ADV 風のモダン UI、ギャラリー。
@@ -109,7 +109,7 @@ cargo run -p noiria-tools --bin noiria-export -- --game games/demo --out target/
 - **音声**: WAV / OGG(Vorbis) を定数メモリでストリーミング再生。BGM / SE（16 バッファ）/ ボイス、フェード、クロスフェード。
 - **動画**: AVI(MJPEG)・IVF(VP9) のフレーム精度の seek、イベント、区間ループ。
 - **セーブ**: 30 枠 + オート/クイック、サムネイル、バックログ、完全スナップショット（`tempsave` / `goback` など）。
-- **配布**: ChaCha20 暗号化 pak、WAV の可逆圧縮（wav-flac）、PNG の WebP ロスレス変換。
+- **配布**: AES-256-CTR 暗号化 pak（NPK2。旧形式 NPK1 も読める）、圧縮プリセット（`lossless` / `balanced` / `compact`）による画像・音声の変換、同梱フォントのサブセット化。
 
 ## ドキュメント
 

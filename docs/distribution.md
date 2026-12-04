@@ -95,8 +95,8 @@ cargo run -p noiria-tools --bin noiria-export -- --game games/sample --out targe
    `*` は `/` を跨がない・`**` は跨ぐ・`?`。`/` を含まないパターンはファイル/ディレクトリ名、含むパターンは
    ゲームからの相対パスに照合し、ディレクトリに当たれば配下ごと除外）。既定除外は `--no-default-excludes` で切る。
    シンボリックリンク/ジャンクション・非 UTF-8 名・大文字小文字だけが違うキーの重複はエラー。
-   `--list` で pak に入ったエントリ（パス・元サイズ・変換）を表示する。
-   WebP / wav-flac 変換は、採用前にデコードし直して元と一致を確認する（不一致なら警告して無変換）。
+   `--list` で pak に入ったエントリ（パス・元サイズ・変換後サイズ・変換）を表示する。
+   画像・音声・フォントの変換（下記「pak の形式と圧縮」）は、採用前にエンジンのデコーダで検証する（不一致なら警告して無変換）。
 5. `out/<target>.tmp/` へ実行ファイル・`game.pak`・`THIRD-PARTY.txt`・`README.txt` を全部書いてから
    `out/<target>/` と入れ替える（既存の出力は一旦退避し、失敗したら戻す）。書き込みに失敗しても旧出力は壊れず、
    exe と `game.pak` の鍵が食い違う配布物は残らない。**`out/<target>/` は毎回丸ごと置き換わる**ので、
@@ -134,6 +134,35 @@ CLI の `--exclude <glob>`** の和集合。glob は `*`（`/` を跨がない�
 文字列でない要素）でもエラーで、該当箇所（例: `pack.exclude[1]`）を示す。エンジン本体は `pack` を読まず無視する。
 `--list` は pak に入ったエントリ、`--list-excluded` は除外されたパスと規則（`project: autotest/**` など）を表示し、
 `noiria-export` は最後に除外件数と内訳を 1 行で表示する。`games/demo` は `autotest/**` を除外している。
+
+## pak の形式と圧縮
+
+`noiria-pack` と `noiria-export` は同じフラグで pak の形式と変換を選ぶ（値を取るフラグは `--preset=compact` とも書ける）。
+
+| フラグ | 既定 | 内容 |
+|---|---|---|
+| `--pak-format npk2\|npk1` | `npk2` | 暗号（NPK2 = AES-256-CTR、NPK1 = ChaCha20）。エンジンはどちらも読む |
+| `--preset lossless\|balanced\|compact` | `lossless` | 下表 |
+| `--font-subset safe\|jis-l1\|off` | `safe` | 同梱 `.ttf` のサブセット化 |
+| `--font-extra-chars <文字>` | なし | サブセットに必ず残す文字（複数回指定すると連結） |
+| `--no-nimg` | | 画像の候補から NIMG を外す（lossless では WebP だけになる） |
+| `--no-webp` | | 画像の候補から WebP を外す |
+| `--webp-effort default\|high` | `default` | WebP の予測: 16px タイルで左/上の 2 モード、または 32px タイルで全 14 モード |
+| `--jpeg-quality <1-100>` | `92` | `compact` の JPEG 品質 |
+| `--no-flac` | | `.wav` の wav-flac 変換をしない |
+| `--audio-ogg auto\|off` | `auto` | `balanced` / `compact` の OGG 変換 |
+
+| プリセット | 画像（`.png`） | 音声（`.wav`） |
+|---|---|---|
+| `lossless` | NIMG / WebP ロスレス（画素は元と完全一致） | wav-flac（元の WAV バイト列を完全復元） |
+| `balanced` | near-lossless（可視画素の RGB を 3 の倍数へ丸めて誤差 ±1。アルファは完全一致、アルファ 0 の画素は RGB を 0 にする）の上で NIMG / WebP | 1 秒を超える WAV は OGG Vorbis q8 も候補 |
+| `compact` | `balanced` に加え、全画素が不透明なら 4:4:4 JPEG も候補 | OGG は q6 |
+
+- 各エントリは、検証に通った候補のうち最小のものを採る。元より小さくならなければ元のバイト列のまま格納する。
+- **`rule/` ディレクトリ（トランジションのルール画像）と `icon.png` は、どのプリセットでも near-lossless・JPEG にしない**（ロスレス変換だけ）。
+- OGG 変換は PATH 上の `ffmpeg`（libvorbis 入り）を使う。無い場合・エンジンの Vorbis デコーダで読めない場合・wav-flac の方が小さい場合は wav-flac（または元の WAV）になる。OGG は `.wav` のパスのまま格納し、エンジンが中身で判別する。
+- フォントのサブセット化は、pak に入る `.ks` `.ts` `.json` `.txt` とエンジン内蔵のランタイムに現れる文字に、`safe` の基本集合（ASCII・Latin-1 記号・一般句読点・矢印・数学記号・罫線・幾何学模様・その他の記号・CJK 記号と句読点・ひらがな・カタカナ・丸数字・全角英数）を加えた文字のグリフだけを残す。`jis-l1` はさらに JIS 第 1 水準漢字 2,965 字を残す（プレイヤーが名前を入力するゲームなど向け）。残す文字はエンジンで読み直してメトリクス・アドバンス・ラスタが元と一致することを確認し、読めない・一致しない・小さくならない場合は警告して元のフォントのまま格納する。対象は TrueType（glyf）の単体 `.ttf` だけ。
+- pack/export の最後に、変換ごとの件数と削減バイト数（`nimg 変換: 12 件, 削減 … バイト` など）を表示する。
 
 ## プレイヤー側の起動
 
@@ -208,12 +237,12 @@ pak には `codec=2 (wav-flac)` として格納する。**エンジンが `read_
 公開仕様は一切変わらない（縮まない場合や 8/24bit 等の非対応フォーマットは従来通り
 DEFLATE/stored にフォールバックする）。
 
-`games/sample` 実測（WAV 5 ファイル）: 21.47MB → 12.29MB（**-42.7%**）。
 エンコーダは `noiria-tools/src/flac_enc.rs`（`noiria-pack`/`noiria-export` の pack 処理から
 呼ばれる）、デコーダは `noiria-core` 側の `codec/flac_subset.rs`（エンジン本体・`Pak::read`
 から呼ばれる）に意図的に別クレートで独立実装してある。`noiria-pack`/`noiria-export` とも
-既定で有効、`--no-flac` で無効化できる（`--no-webp` と同様、圧縮を試みず元の WAV バイト列の
-まま DEFLATE/stored ルートで格納する）。
+既定で有効、`--no-flac` で無効化できる（圧縮を試みず元の WAV バイト列のまま DEFLATE/stored
+ルートで格納する）。`--preset balanced` / `compact` では 1 秒を超える WAV を OGG Vorbis にすることもある
+（上記「pak の形式と圧縮」）。
 
 ## 既知の制約
 

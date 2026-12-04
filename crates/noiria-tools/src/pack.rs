@@ -1,16 +1,89 @@
-//! ゲームディレクトリを NPK1 暗号化 pak にまとめる（`noiria-pack` CLI の実体）。
+//! ゲームディレクトリを暗号化 pak（既定 NPK2）にまとめる（`noiria-pack` CLI の実体）。
 //! `noiria-export`（バイナリパッチ付き配布ビルド生成）からも同じロジックを使う。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
-use noiria_core::pak::{self, PackReport};
+use noiria_core::pak::{self, PackReport, PakFormat};
+
+use crate::font_subset;
+use crate::webp_fast::{self, Effort};
 
 /// 既定で pak から外すゴミ（ドットファイル/ドットディレクトリは名前の先頭が `.` で判定）。
 /// 名前は ASCII 大文字小文字を区別せず、ベース名に対して照合する。
 const JUNK_NAMES: &[&str] = &["thumbs.db", "desktop.ini"];
 const JUNK_SUFFIXES: &[&str] = &["~", ".bak", ".tmp"];
+
+/// フォントのサブセット化で文字を拾うテキスト資産の拡張子。
+const TEXT_EXTS: &[&str] = &["ks", "ts", "json", "txt"];
+
+/// `--preset`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Preset {
+    /// 画素・音声とも元と完全一致する変換だけ。
+    #[default]
+    Lossless,
+    /// 画像は near-lossless（RGB 誤差 ±1）、1 秒超の WAV は OGG Vorbis q8。
+    Balanced,
+    /// `Balanced` に加え、不透明画像は 4:4:4 JPEG も候補にし、OGG は q6。
+    Compact,
+}
+
+/// pak へ格納するときの変換設定（`noiria-pack` / `noiria-export` 共通）。
+/// どの変換も、元より小さく、かつエンジンのデコーダで検証できた場合だけ採用する。
+#[derive(Clone, Debug)]
+pub struct Compression {
+    pub preset: Preset,
+    pub format: PakFormat,
+    pub font_subset: font_subset::Mode,
+    /// `--font-extra-chars`: サブセットに必ず残す文字。
+    pub font_extra_chars: String,
+    /// `.png` を NIMG の候補にする（`--no-nimg` で false）。
+    pub nimg: bool,
+    /// `.png` を WebP ロスレス（高速デコード向けサブセット VP8L）の候補にする（`--no-webp` で false）。
+    pub webp: bool,
+    pub webp_effort: Effort,
+    /// `Compact` の JPEG 品質（1..=100）。
+    pub jpeg_quality: u8,
+    /// `.wav` を wav-flac (pak codec=2) へ可逆変換する（`--no-flac` で false）。
+    pub flac: bool,
+    /// `Balanced` / `Compact` で 1 秒超の `.wav` を OGG Vorbis にする（PATH 上の ffmpeg を使う。
+    /// `--audio-ogg=off` で false）。
+    pub audio_ogg: bool,
+}
+
+impl Default for Compression {
+    fn default() -> Self {
+        Self {
+            preset: Preset::Lossless,
+            format: PakFormat::Npk2,
+            font_subset: font_subset::Mode::Safe,
+            font_extra_chars: String::new(),
+            nimg: true,
+            webp: true,
+            webp_effort: Effort::Default,
+            jpeg_quality: 92,
+            flac: true,
+            audio_ogg: true,
+        }
+    }
+}
+
+impl Compression {
+    /// 可逆な WebP / wav-flac 変換だけを個別に選ぶ（NIMG・フォント・OGG は使わない）。
+    pub fn only(webp: bool, flac: bool) -> Self {
+        Self {
+            font_subset: font_subset::Mode::Off,
+            nimg: false,
+            webp,
+            flac,
+            audio_ogg: false,
+            ..Self::default()
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PackOptions {
@@ -24,23 +97,22 @@ pub struct PackOptions {
     pub default_excludes: bool,
     /// 走査しないパス（出力先ディレクトリ・出力 pak 自身など）。未作成でもよい。
     pub skip_paths: Vec<PathBuf>,
-    /// `.png` エントリを WebP ロスレスへ変換（元 PNG より小さく、かつデコードし直して
-    /// 元と一致する場合だけ採用）。
-    pub webp: bool,
-    /// `.wav` エントリを wav-flac (pak codec=2) へ可逆変換（元 WAV より小さく、かつ
-    /// デコードし直して元と一致する場合だけ採用）。
-    pub flac: bool,
+    pub compression: Compression,
 }
 
 impl PackOptions {
+    /// 除外は既定のまま、変換は [`Compression::only`]。
     pub fn new(webp: bool, flac: bool) -> Self {
+        Self::with_compression(Compression::only(webp, flac))
+    }
+
+    pub fn with_compression(compression: Compression) -> Self {
         Self {
             exclude: Vec::new(),
             project_excludes: true,
             default_excludes: true,
             skip_paths: Vec::new(),
-            webp,
-            flac,
+            compression,
         }
     }
 }
@@ -50,7 +122,10 @@ pub struct PackedEntry {
     pub path: String,
     /// 変換前（ディスク上）のバイト数。
     pub plain_len: u64,
-    /// `Some("webp")` / `Some("wav-flac")`: 変換を採用した。
+    /// 変換後（pak の DEFLATE 前）のバイト数。変換しなければ `plain_len` と同じ。
+    pub packed_len: u64,
+    /// 採用した変換（`nimg` `webp` `jpeg` `ogg` `wav-flac` `font-subset`。near-lossless は
+    /// `nimg (grid±1)` のように付記）。
     pub conversion: Option<&'static str>,
 }
 
@@ -119,6 +194,21 @@ pub fn excluded_summary(excluded: &[ExcludedEntry]) -> String {
     )
 }
 
+/// 変換ごとの `nimg 変換: 3 件, 削減 1234 バイト` 行（変換名順。何も変換しなければ空）。
+pub fn conversion_summary(entries: &[PackedEntry]) -> Vec<String> {
+    let mut by: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    for e in entries {
+        if let Some(c) = e.conversion {
+            let s = by.entry(c).or_default();
+            s.0 += 1;
+            s.1 += e.plain_len.saturating_sub(e.packed_len);
+        }
+    }
+    by.into_iter()
+        .map(|(c, (n, saved))| format!("{c} 変換: {n} 件, 削減 {saved} バイト"))
+        .collect()
+}
+
 /// `noiria-pack` と `noiria-export` の共通 CLI フラグ。
 pub struct CommonPackCli {
     pub game: Option<PathBuf>,
@@ -128,8 +218,7 @@ pub struct CommonPackCli {
     pub project_excludes: bool,
     pub list: bool,
     pub list_excluded: bool,
-    pub webp: bool,
-    pub flac: bool,
+    pub compression: Compression,
 }
 
 impl Default for CommonPackCli {
@@ -142,53 +231,126 @@ impl Default for CommonPackCli {
             project_excludes: true,
             list: false,
             list_excluded: false,
-            webp: true,
-            flac: true,
+            compression: Compression::default(),
         }
     }
 }
 
 impl CommonPackCli {
-    /// `argv[*i]` が共通フラグなら消費して `Ok(true)` を返す（値を取るフラグは `*i` を 1 進める）。
+    /// `argv[*i]` が共通フラグなら消費して `Ok(true)` を返す（値を `--flag value` で取る
+    /// フラグは `*i` を 1 進める）。
     pub fn try_consume(&mut self, argv: &[String], i: &mut usize) -> Result<bool> {
-        let next_val = |flag: &str, i: &mut usize| -> Result<&String> {
+        let arg = argv[*i].as_str();
+        let (name, inline) = match arg.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v)),
+            _ => (arg, None),
+        };
+        let value = |i: &mut usize| -> Result<String> {
+            if let Some(v) = inline {
+                return Ok(v.to_string());
+            }
             let v = argv
                 .get(*i + 1)
-                .with_context(|| format!("{flag} には値が必要です"))?;
+                .with_context(|| format!("{name} には値が必要です"))?;
             *i += 1;
-            Ok(v)
+            Ok(v.clone())
         };
-        match argv[*i].as_str() {
-            "--game" => self.game = Some(next_val("--game", i)?.into()),
-            "--out" => self.out = Some(next_val("--out", i)?.into()),
-            "--exclude" => self.exclude.push(next_val("--exclude", i)?.clone()),
+        let bad =
+            |v: &str, allowed: &str| anyhow::anyhow!("{name} に不明な値です: {v}（{allowed}）");
+        let c = &mut self.compression;
+        match name {
+            "--game" => self.game = Some(value(i)?.into()),
+            "--out" => self.out = Some(value(i)?.into()),
+            "--exclude" => self.exclude.push(value(i)?),
+            "--preset" => {
+                c.preset = match value(i)?.as_str() {
+                    "lossless" => Preset::Lossless,
+                    "balanced" => Preset::Balanced,
+                    "compact" => Preset::Compact,
+                    v => return Err(bad(v, "lossless / balanced / compact")),
+                }
+            }
+            "--pak-format" => {
+                c.format = match value(i)?.as_str() {
+                    "npk2" => PakFormat::Npk2,
+                    "npk1" => PakFormat::Npk1,
+                    v => return Err(bad(v, "npk2 / npk1")),
+                }
+            }
+            "--font-subset" => {
+                c.font_subset = match value(i)?.as_str() {
+                    "safe" => font_subset::Mode::Safe,
+                    "jis-l1" => font_subset::Mode::JisL1,
+                    "off" => font_subset::Mode::Off,
+                    v => return Err(bad(v, "safe / jis-l1 / off")),
+                }
+            }
+            "--font-extra-chars" => c.font_extra_chars.push_str(&value(i)?),
+            "--webp-effort" => {
+                c.webp_effort = match value(i)?.as_str() {
+                    "default" => Effort::Default,
+                    "high" => Effort::High,
+                    v => return Err(bad(v, "default / high")),
+                }
+            }
+            "--jpeg-quality" => {
+                let v = value(i)?;
+                c.jpeg_quality = v
+                    .parse()
+                    .ok()
+                    .filter(|q| (1..=100).contains(q))
+                    .ok_or_else(|| bad(&v, "1〜100 の整数"))?;
+            }
+            "--audio-ogg" => {
+                c.audio_ogg = match value(i)?.as_str() {
+                    "auto" => true,
+                    "off" => false,
+                    v => return Err(bad(v, "auto / off")),
+                }
+            }
+            _ if inline.is_some() => return Ok(false),
             "--no-default-excludes" => self.default_excludes = false,
             "--no-project-excludes" => self.project_excludes = false,
             "--list" => self.list = true,
             "--list-excluded" => self.list_excluded = true,
-            "--no-webp" => self.webp = false,
-            "--no-flac" => self.flac = false,
+            "--no-nimg" => c.nimg = false,
+            "--no-webp" => c.webp = false,
+            "--no-flac" => c.flac = false,
             _ => return Ok(false),
         }
         Ok(true)
     }
+
+    pub fn pack_options(&self) -> PackOptions {
+        PackOptions {
+            exclude: self.exclude.clone(),
+            project_excludes: self.project_excludes,
+            default_excludes: self.default_excludes,
+            skip_paths: Vec::new(),
+            compression: self.compression.clone(),
+        }
+    }
 }
 
-/// `--list` / `--list-excluded` と除外件数要約の共通出力。
+/// `--list` / `--list-excluded`、変換の要約と除外件数要約の共通出力。
 pub fn print_pack_listing(
     entries: &[PackedEntry],
     excluded: &[ExcludedEntry],
     list: bool,
     list_excluded: bool,
 ) {
+    for line in conversion_summary(entries) {
+        println!("{line}");
+    }
     if list {
         for e in entries {
-            println!(
-                "  {}  {} バイト{}",
-                e.path,
-                e.plain_len,
-                e.conversion.map(|c| format!("  [{c}]")).unwrap_or_default()
-            );
+            match e.conversion {
+                Some(c) => println!(
+                    "  {}  {} → {} バイト  [{c}]",
+                    e.path, e.plain_len, e.packed_len
+                ),
+                None => println!("  {}  {} バイト", e.path, e.plain_len),
+            }
         }
     }
     println!("{}", excluded_summary(excluded));
@@ -199,18 +361,12 @@ pub fn print_pack_listing(
     }
 }
 
-/// `game_dir` 配下を再帰的に走査し、`(相対パス, 平文バイト列)` を集めて NPK1 pak を作る。
+/// `game_dir` 配下を再帰的に走査し、`(相対パス, 平文バイト列)` を集めて NPK2 pak を作る。
 /// 相対パスは OS に関わらず常に `/` 区切り（`noiria_core::pak` の index キーと揃える）。
 /// `exclude` は glob（[`PackOptions::exclude`]）。既定除外は有効（ドットファイル・ゴミ）。
 /// 警告は stderr へ出す（構造化して受け取りたい場合は [`pack_dir_with`]）。
-/// `webp` が true なら `.png` エントリを WebP ロスレスへ変換し、元 PNG より小さい場合
-/// だけ差し替える（サイズ悪化ゼロ保証。パス・拡張子は `.png` のまま — エンジン側は
-/// `assets::decode_image_bytes` のマジックバイト判定で振り分ける）。
-/// `flac` が true なら `.wav` エントリを wav-flac (pak codec=2) へ可逆変換し、元 WAV より
-/// 小さい場合だけ採用する（サイズ悪化ゼロ保証。読込時に `pak::Pak::read` が元 WAV バイト列を
-/// 完全復元するので、シナリオ・`audio.rs` からは常に元の WAV に見える）。
-/// どちらの変換も、採用前にデコードし直して元と一致することを確認する
-/// （不一致なら変換しない）。
+/// `webp` / `flac` は [`Compression::only`] の可逆変換（画像は `.png` パスのまま中身だけ
+/// WebP に、WAV は読込時に元の WAV バイト列を完全復元する wav-flac (pak codec=2) にする）。
 pub fn pack_dir(
     game_dir: &Path,
     key: &[u8; 32],
@@ -227,21 +383,29 @@ pub fn pack_dir(
     Ok((out.pak, out.report))
 }
 
+/// [`PackOptions::compression`] に従って変換しながら pak を作る。変換は 1 エントリずつ
+/// 独立なので全コアで並列に行い、結果は並列度によらず同じになる。
 pub fn pack_dir_with(game_dir: &Path, key: &[u8; 32], opts: &PackOptions) -> Result<PackOutput> {
     pack_with_encoders(game_dir, key, opts, &Encoders::default())
 }
 
-/// 変換エンコーダ。テストで「デコードし直すと元と一致しない」エンコーダを差し込むために分離してある。
+type WebpEncoder = fn(u32, u32, &[u8], Effort) -> Option<Vec<u8>>;
+
+/// 外部に依存するエンコーダ。テストで「デコードし直すと元と一致しない」エンコーダや、
+/// ffmpeg の代わりを差し込むために分離してある。
 struct Encoders {
-    webp: fn(u32, u32, &[u8]) -> Option<Vec<u8>>,
+    webp: WebpEncoder,
     flac: fn(&[u8]) -> Option<Vec<u8>>,
+    /// (WAV, Vorbis 品質) → OGG。
+    ogg: fn(&[u8], u8) -> Option<Vec<u8>>,
 }
 
 impl Default for Encoders {
     fn default() -> Self {
         Self {
-            webp: |w, h, rgba| noiria_core::codec::webp::encode_lossless(w, h, rgba).ok(),
+            webp: webp_fast::encode,
             flac: crate::flac_enc::try_encode,
+            ogg: ffmpeg_vorbis,
         }
     }
 }
@@ -271,61 +435,44 @@ fn pack_with_encoders(
         infos.push(PackedEntry {
             path: key_path.clone(),
             plain_len: bytes.len() as u64,
+            packed_len: bytes.len() as u64,
             conversion: None,
         });
         entries.push((key_path, bytes));
     }
 
+    let converted = convert_all(&entries, &opts.compression, enc);
     let mut warnings = Vec::new();
     let mut webp_converted_count = 0usize;
     let mut webp_bytes_saved = 0u64;
-    if opts.webp {
-        for ((path, bytes), info) in entries.iter_mut().zip(infos.iter_mut()) {
-            if !path.to_ascii_lowercase().ends_with(".png") {
-                continue;
+    let mut flac_blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (((path, bytes), info), conv) in entries.iter_mut().zip(infos.iter_mut()).zip(converted) {
+        warnings.extend(conv.warnings.into_iter().map(|w| format!("{path}: {w}")));
+        if let Some((new, label)) = conv.bytes {
+            if label.starts_with("webp") {
+                webp_converted_count += 1;
+                webp_bytes_saved += (bytes.len() - new.len()) as u64;
             }
-            match try_encode_webp(bytes, enc.webp) {
-                WebpOutcome::Converted(webp_bytes) if webp_bytes.len() < bytes.len() => {
-                    webp_bytes_saved += (bytes.len() - webp_bytes.len()) as u64;
-                    webp_converted_count += 1;
-                    info.conversion = Some("webp");
-                    *bytes = webp_bytes;
-                }
-                WebpOutcome::Converted(_) | WebpOutcome::Unsupported => {}
-                WebpOutcome::Mismatch => warnings.push(format!(
-                    "{path}: WebP をデコードし直すと元の PNG と一致しないため、PNG のまま格納します"
-                )),
-            }
+            info.conversion = Some(label);
+            info.packed_len = new.len() as u64;
+            *bytes = new;
+        } else if let Some(blob) = conv.flac {
+            info.conversion = Some("wav-flac");
+            info.packed_len = blob.len() as u64;
+            flac_blobs.insert(path.clone(), blob);
         }
     }
 
-    let mut flac_paths: Vec<String> = Vec::new();
-    let flac = opts.flac;
-    let (pak_bytes, mut report) = pak::build_with_special_codec(entries, key, |path, data| {
-        if !(flac && path.to_ascii_lowercase().ends_with(".wav")) {
-            return None;
-        }
-        let blob = (enc.flac)(data)?;
-        match noiria_core::codec::flac_subset::decode_wav(&blob) {
-            Ok(back) if back == data => {
-                flac_paths.push(path.to_string());
-                Some((pak::CODEC_WAV_FLAC, blob))
-            }
-            _ => {
-                warnings.push(format!(
-                    "{path}: wav-flac をデコードし直すと元の WAV と一致しないため、通常の圧縮で格納します"
-                ));
-                None
-            }
-        }
-    });
-    for info in infos.iter_mut() {
-        if flac_paths.contains(&info.path) {
-            info.conversion = Some("wav-flac");
-        }
-    }
+    let (pak_bytes, mut report) =
+        pak::build_with_special_codec(entries, key, opts.compression.format, |path, _| {
+            flac_blobs
+                .remove(path)
+                .map(|blob| (pak::CODEC_WAV_FLAC, blob))
+        });
     report.webp_converted_count = webp_converted_count;
     report.webp_bytes_saved = webp_bytes_saved;
+    // build はファイルを差し替えた後のバイト列しか見ないので、元サイズはディスク上の合計に戻す。
+    report.total_plain_len = infos.iter().map(|e| e.plain_len).sum();
     Ok(PackOutput {
         pak: pak_bytes,
         report,
@@ -335,31 +482,291 @@ fn pack_with_encoders(
     })
 }
 
-enum WebpOutcome {
-    Converted(Vec<u8>),
-    /// 非対応 PNG 亜種などでデコード/エンコード自体が失敗した（pack 全体は失敗させない）。
-    Unsupported,
-    /// エンコードできたが、デコードし直した結果が元の画素と一致しない。
-    Mismatch,
+/// 1 エントリの変換結果。
+#[derive(Default)]
+struct Converted {
+    /// 中身の差し替えと変換名（パスは元のまま。エンジンはマジックバイトで判別する）。
+    bytes: Option<(Vec<u8>, &'static str)>,
+    /// wav-flac (pak codec=2) として格納する blob。
+    flac: Option<Vec<u8>>,
+    warnings: Vec<String>,
 }
 
-/// PNG バイト列を WebP ロスレスへ再エンコードし、デコードし直して画素が元と一致することを確認する。
-fn try_encode_webp(
-    png_bytes: &[u8],
-    encode: fn(u32, u32, &[u8]) -> Option<Vec<u8>>,
-) -> WebpOutcome {
-    let Ok(png) = noiria_core::codec::png::decode(png_bytes) else {
-        return WebpOutcome::Unsupported;
-    };
-    let Some(webp) = encode(png.width, png.height, &png.rgba) else {
-        return WebpOutcome::Unsupported;
-    };
-    match noiria_core::codec::webp::decode_rgba(&webp) {
-        Ok((w, h, rgba)) if (w, h) == (png.width, png.height) && rgba == png.rgba => {
-            WebpOutcome::Converted(webp)
+fn extension(path: &str) -> String {
+    path.rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// 全エントリを並列に変換する（大きいものから取り、最後に 1 スレッドだけ長く走るのを避ける）。
+fn convert_all(entries: &[(String, Vec<u8>)], c: &Compression, enc: &Encoders) -> Vec<Converted> {
+    let chars = (c.font_subset != font_subset::Mode::Off
+        && entries.iter().any(|(p, _)| extension(p) == "ttf"))
+    .then(|| {
+        let texts: Vec<_> = entries
+            .iter()
+            .filter(|(p, _)| TEXT_EXTS.contains(&extension(p).as_str()))
+            .map(|(_, b)| String::from_utf8_lossy(b))
+            .collect();
+        font_subset::charset(
+            c.font_subset,
+            texts.iter().map(|t| t.as_ref()),
+            &c.font_extra_chars,
+        )
+    });
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(entries[i].1.len()));
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(entries.len());
+    let mut results: Vec<Converted> = entries.iter().map(|_| Converted::default()).collect();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let (path, data) = &entries[i];
+                        done.push((i, convert_entry(path, data, c, chars.as_ref(), enc)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for h in handles {
+            let done = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            for (i, r) in done {
+                results[i] = r;
+            }
         }
-        _ => WebpOutcome::Mismatch,
+    });
+    results
+}
+
+fn convert_entry(
+    path: &str,
+    data: &[u8],
+    c: &Compression,
+    chars: Option<&BTreeSet<char>>,
+    enc: &Encoders,
+) -> Converted {
+    match (extension(path).as_str(), chars) {
+        ("png", _) => convert_png(path, data, c, enc),
+        ("wav", _) => convert_wav(data, c, enc),
+        ("ttf", Some(chars)) => match font_subset::subset(data, chars) {
+            Ok(sub) if sub.len() < data.len() => Converted {
+                bytes: Some((sub, "font-subset")),
+                ..Converted::default()
+            },
+            Ok(_) => Converted::default(),
+            Err(e) => Converted {
+                warnings: vec![format!(
+                    "フォントをサブセット化できないため元のまま格納します: {e:#}"
+                )],
+                ..Converted::default()
+            },
+        },
+        _ => Converted::default(),
     }
+}
+
+/// 非可逆・near-lossless 変換をしない画像（トランジション用のルール画像とアプリアイコン）。
+fn is_protected_image(path: &str) -> bool {
+    let mut parts = path.split('/');
+    let name = parts.next_back().unwrap_or("");
+    name.eq_ignore_ascii_case("icon.png") || parts.any(|p| p.eq_ignore_ascii_case("rule"))
+}
+
+/// PNG を NIMG / WebP / JPEG の候補へ変換し、検証に通った中で最小のものを採る
+/// （元の PNG より小さくなければ変換しない）。
+fn convert_png(path: &str, png: &[u8], c: &Compression, enc: &Encoders) -> Converted {
+    let mut out = Converted::default();
+    let lossy = c.preset != Preset::Lossless && !is_protected_image(path);
+    if !(c.nimg || c.webp || (c.preset == Preset::Compact && lossy)) {
+        return out;
+    }
+    let Ok(img) = noiria_core::codec::png::decode(png) else {
+        return out;
+    };
+    let (w, h) = (img.width, img.height);
+    let mut grid = None;
+    if lossy {
+        let mut q = img.rgba.clone();
+        webp_fast::near_lossless_grid(&mut q);
+        grid = Some(q);
+    }
+    let pixels = grid.as_deref().unwrap_or(&img.rgba);
+    let mut best: Option<(Vec<u8>, &'static str)> = None;
+    let mut offer = |bytes: Vec<u8>, label: &'static str| {
+        if bytes.len() < best.as_ref().map_or(png.len(), |b| b.0.len()) {
+            best = Some((bytes, label));
+        }
+    };
+    let decodes_exactly = |res: Result<(u32, u32, Vec<u8>)>| {
+        res.is_ok_and(|(dw, dh, back)| (dw, dh) == (w, h) && back == pixels)
+    };
+    if c.nimg {
+        match noiria_core::codec::nimg::encode(w, h, pixels, 4) {
+            Ok(b) if decodes_exactly(noiria_core::codec::nimg::decode_rgba(&b)) => {
+                offer(b, if lossy { "nimg (grid±1)" } else { "nimg" })
+            }
+            Ok(_) => out
+                .warnings
+                .push("NIMG をデコードし直すと画素が一致しないため使いません".into()),
+            Err(_) => {}
+        }
+    }
+    if c.webp
+        && let Some(b) = (enc.webp)(w, h, pixels, c.webp_effort)
+    {
+        if decodes_exactly(noiria_core::codec::webp::decode_rgba(&b)) {
+            offer(b, if lossy { "webp (grid±1)" } else { "webp" });
+        } else {
+            out.warnings
+                .push("WebP をデコードし直すと画素が一致しないため使いません".into());
+        }
+    }
+    if c.preset == Preset::Compact
+        && lossy
+        && img.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+        && let Some(b) = encode_jpeg(w, h, &img.rgba, c.jpeg_quality)
+    {
+        if noiria_core::codec::jpeg::decode(&b).is_ok_and(|j| (j.width, j.height) == (w, h)) {
+            offer(b, "jpeg");
+        } else {
+            out.warnings
+                .push("JPEG をエンジンでデコードできないため使いません".into());
+        }
+    }
+    out.bytes = best;
+    out
+}
+
+/// 4:4:4（クロマ間引きなし）のベースライン JPEG。
+fn encode_jpeg(w: u32, h: u32, rgba: &[u8], quality: u8) -> Option<Vec<u8>> {
+    let rgb: Vec<u8> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(out)
+}
+
+/// WAV を OGG Vorbis（非可逆、1 秒超・Balanced/Compact のみ）と wav-flac（可逆）の候補へ
+/// 変換し、小さい方を採る。OGG は `.wav` パスのまま格納し、エンジンがマジックバイトで判別する。
+fn convert_wav(wav: &[u8], c: &Compression, enc: &Encoders) -> Converted {
+    let mut out = Converted::default();
+    if c.flac
+        && let Some(blob) = (enc.flac)(wav)
+    {
+        if noiria_core::codec::flac_subset::decode_wav(&blob).is_ok_and(|back| back == wav) {
+            out.flac = Some(blob);
+        } else {
+            out.warnings.push(
+                "wav-flac をデコードし直すと元の WAV と一致しないため、通常の圧縮で格納します"
+                    .into(),
+            );
+        }
+    }
+    let quality = match c.preset {
+        Preset::Lossless => return out,
+        Preset::Balanced => 8,
+        Preset::Compact => 6,
+    };
+    let Ok(header) = noiria_core::codec::wav::parse_header(&mut std::io::Cursor::new(wav)) else {
+        return out;
+    };
+    let frame_bytes = header.channels as u64 * header.format.bytes_per_sample() as u64;
+    let long_enough = header.sample_rate > 0
+        && frame_bytes > 0
+        && header.data_len / frame_bytes > u64::from(header.sample_rate);
+    if !(c.audio_ogg && long_enough) {
+        return out;
+    }
+    let Some(ogg) = (enc.ogg)(wav, quality) else {
+        return out;
+    };
+    let matches = noiria_core::codec::vorbis::decode(&ogg).is_ok_and(|v| {
+        (v.channels, v.sample_rate) == (header.channels, header.sample_rate)
+            && !v.samples.is_empty()
+    });
+    if !matches {
+        out.warnings
+            .push("OGG をエンジンでデコードできないため使いません".into());
+    } else if ogg.len() < out.flac.as_ref().map_or(wav.len(), Vec::len) {
+        out.flac = None;
+        out.bytes = Some((ogg, "ogg"));
+    }
+    out
+}
+
+/// PATH 上の ffmpeg（libvorbis 入り）で WAV を OGG Vorbis にする。無ければ `None`。
+fn ffmpeg_vorbis(wav: &[u8], quality: u8) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let available = *AVAILABLE.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).contains("libvorbis")
+            })
+    });
+    if !available {
+        return None;
+    }
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "wav",
+            "-i",
+            "pipe:0",
+        ])
+        // bitexact: エンコーダのバージョン文字列と Ogg のシリアル番号を固定し、出力を決定的にする。
+        .args([
+            "-map_metadata",
+            "-1",
+            "-fflags",
+            "+bitexact",
+            "-flags:a",
+            "+bitexact",
+        ])
+        .args([
+            "-c:a",
+            "libvorbis",
+            "-q:a",
+            &quality.to_string(),
+            "-f",
+            "ogg",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+    let ogg = std::thread::scope(|s| {
+        // 書き込みと読み出しを並行させないと、パイプが詰まって ffmpeg と相互に待ちになる。
+        s.spawn(move || stdin.write_all(wav));
+        let mut ogg = Vec::new();
+        stdout.read_to_end(&mut ogg).ok().map(|_| ogg)
+    });
+    let status = child.wait().ok()?;
+    ogg.filter(|o| status.success() && !o.is_empty())
 }
 
 /// ASCII の大文字小文字だけが違うキーは、Windows では共存できず Linux では別ファイルになる
@@ -767,18 +1174,15 @@ mod tests {
         assert_eq!(listed, [("a/b.txt", 2), ("z.txt", 1)]);
     }
 
-    /// 圧縮に適した合成 PNG（大きな単色領域）を作る。WebP ロスレスの方が
-    /// 確実に小さくなる素材（自作 PNG エンコーダは stored ブロックのみのため）。
+    /// WebP / NIMG の方が確実に小さくなる合成 PNG: グレーのノイズ。subtract-green で
+    /// R・B の残差が 0 になるが、PNG（行フィルタ + DEFLATE）はチャンネル間の相関を使えない。
     fn compressible_png(w: u32, h: u32) -> Vec<u8> {
+        let mut seed = 1u32;
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                if (x / 16 + y / 16) % 2 == 0 {
-                    rgba.extend_from_slice(&[200, 60, 60, 255]);
-                } else {
-                    rgba.extend_from_slice(&[60, 60, 200, 255]);
-                }
-            }
+        for _ in 0..w * h {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (seed >> 24) as u8;
+            rgba.extend_from_slice(&[v, v, v, 255]);
         }
         noiria_core::codec::png::encode(w, h, &rgba)
     }
@@ -848,10 +1252,10 @@ mod tests {
 
         // 画素を 1 つ壊した（= デコーダと食い違う）WebP を返すエンコーダ。
         let corrupting = Encoders {
-            webp: |w, h, rgba| {
+            webp: |w, h, rgba, effort| {
                 let mut bad = rgba.to_vec();
                 bad[0] ^= 1;
-                noiria_core::codec::webp::encode_lossless(w, h, &bad).ok()
+                webp_fast::encode(w, h, &bad, effort)
             },
             ..Encoders::default()
         };
@@ -981,6 +1385,365 @@ mod tests {
             Some(noiria_core::pak::CODEC_WAV_FLAC)
         );
         assert_eq!(pak.read("bgm/main.wav").unwrap(), wav_bytes);
+    }
+
+    fn preset(p: Preset) -> PackOptions {
+        PackOptions::with_compression(Compression {
+            preset: p,
+            ..Compression::default()
+        })
+    }
+
+    /// 写真に近い（なめらかな勾配 + 弱いノイズ）画像。
+    fn photo_rgba(w: u32, h: u32, alpha: u8) -> Vec<u8> {
+        let mut seed = 7u32;
+        let mut v = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = seed >> 28;
+                v.extend_from_slice(&[
+                    ((x * 255 / w) + n).min(255) as u8,
+                    ((y * 255 / h) + n).min(255) as u8,
+                    (((x + y) * 127 / (w + h)) + 60 + n) as u8,
+                    alpha,
+                ]);
+            }
+        }
+        v
+    }
+
+    /// `GameDir` は開発用鍵で開くので、`pak` は `pak::dev_key()` で作っておく。
+    fn load(pak: &[u8], rel: &str) -> (u32, u32, Vec<u8>) {
+        let out = TestRoot::new("pack_load");
+        let path = out.write("game.pak", pak);
+        let (dir, _) = noiria_core::assets::GameDir::open(&path).unwrap();
+        dir.load_image_rgba(rel).unwrap()
+    }
+
+    fn conversion<'a>(out: &'a PackOutput, path: &str) -> Option<&'a str> {
+        out.entries
+            .iter()
+            .find(|e| e.path == path)
+            .unwrap()
+            .conversion
+    }
+
+    #[test]
+    fn lossless_preset_converts_png_bit_exactly_and_defaults_to_npk2() {
+        let root = TestRoot::new("pack_lossless");
+        write(&root, "game.json", br#"{"title":"t","id":"t"}"#);
+        let png = compressible_png(256, 256);
+        write(&root, "bg/room.png", &png);
+        let key = noiria_core::pak::dev_key();
+        let out = pack_dir_with(root.path(), &key, &preset(Preset::Lossless)).unwrap();
+        assert_eq!(&out.pak[..4], b"NPK2");
+        let label = conversion(&out, "bg/room.png").unwrap();
+        assert!(label == "nimg" || label == "webp", "{label}");
+        let original = noiria_core::codec::png::decode(&png).unwrap();
+        assert_eq!(load(&out.pak, "bg/room.png").2, original.rgba);
+
+        let mut npk1 = preset(Preset::Lossless);
+        npk1.compression.format = PakFormat::Npk1;
+        let out = pack_dir_with(root.path(), &key, &npk1).unwrap();
+        assert_eq!(&out.pak[..4], b"NPK1");
+        assert_eq!(load(&out.pak, "bg/room.png").2, original.rgba);
+    }
+
+    #[test]
+    fn no_nimg_uses_webp_and_conversions_are_reported() {
+        let root = TestRoot::new("pack_no_nimg");
+        write(&root, "game.json", b"{}");
+        write(&root, "a.png", &compressible_png(128, 128));
+        let mut opts = preset(Preset::Lossless);
+        opts.compression.nimg = false;
+        let out = pack_dir_with(root.path(), &[0u8; 32], &opts).unwrap();
+        assert_eq!(conversion(&out, "a.png"), Some("webp"));
+        assert_eq!(out.report.webp_converted_count, 1);
+        let summary = conversion_summary(&out.entries);
+        assert_eq!(summary.len(), 1);
+        assert!(
+            summary[0].starts_with("webp 変換: 1 件, 削減 "),
+            "{summary:?}"
+        );
+    }
+
+    #[test]
+    fn near_lossless_presets_never_touch_rule_masks_or_the_icon() {
+        let root = TestRoot::new("pack_balanced");
+        write(&root, "game.json", br#"{"title":"t","id":"t"}"#);
+        let rgba = photo_rgba(96, 64, 255);
+        let png = noiria_core::codec::png::encode(96, 64, &rgba);
+        for rel in [
+            "bg/room.png",
+            "rule/wipe.png",
+            "icon.png",
+            "ui/Rule/mask.png",
+        ] {
+            write(&root, rel, &png);
+        }
+        let key = noiria_core::pak::dev_key();
+        for p in [Preset::Balanced, Preset::Compact] {
+            let out = pack_dir_with(root.path(), &key, &preset(p)).unwrap();
+            for rel in ["rule/wipe.png", "icon.png", "ui/Rule/mask.png"] {
+                assert!(
+                    matches!(conversion(&out, rel), Some("nimg" | "webp")),
+                    "{p:?} {rel}: {:?}",
+                    conversion(&out, rel)
+                );
+                assert_eq!(load(&out.pak, rel).2, rgba, "{p:?} {rel}");
+            }
+            let room = load(&out.pak, "bg/room.png").2;
+            match conversion(&out, "bg/room.png") {
+                Some("nimg (grid±1)" | "webp (grid±1)") => {
+                    for (a, b) in rgba.iter().zip(&room) {
+                        assert!(a.abs_diff(*b) <= 1);
+                    }
+                }
+                Some("jpeg") => assert_eq!(p, Preset::Compact),
+                other => panic!("{p:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn compact_uses_jpeg_only_for_opaque_images() {
+        let root = TestRoot::new("pack_compact");
+        write(&root, "game.json", br#"{"title":"t","id":"t"}"#);
+        let (w, h) = (128, 96);
+        write(
+            &root,
+            "bg/opaque.png",
+            &noiria_core::codec::png::encode(w, h, &photo_rgba(w, h, 255)),
+        );
+        write(
+            &root,
+            "ch/translucent.png",
+            &noiria_core::codec::png::encode(w, h, &photo_rgba(w, h, 254)),
+        );
+        let key = noiria_core::pak::dev_key();
+        let out = pack_dir_with(root.path(), &key, &preset(Preset::Compact)).unwrap();
+        assert_eq!(conversion(&out, "bg/opaque.png"), Some("jpeg"));
+        assert_ne!(conversion(&out, "ch/translucent.png"), Some("jpeg"));
+        let (dw, dh, _) = load(&out.pak, "bg/opaque.png");
+        assert_eq!((dw, dh), (w, h));
+        let out = pack_dir_with(root.path(), &key, &preset(Preset::Balanced)).unwrap();
+        assert_ne!(conversion(&out, "bg/opaque.png"), Some("jpeg"));
+    }
+
+    const OGG_VECTOR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../noiria-core/tests/vectors_audio/mono1_a_boy2.ogg"
+    );
+
+    /// `OGG_VECTOR` と同じチャンネル数・レートで、可逆圧縮しにくい `seconds` 秒の WAV。
+    fn noise_wav_like_vector(seconds: f32) -> Vec<u8> {
+        let v = noiria_core::codec::vorbis::decode(&std::fs::read(OGG_VECTOR).unwrap()).unwrap();
+        let samples = (v.sample_rate as f32 * seconds) as usize * v.channels as usize;
+        let mut seed = 3u32;
+        let body: Vec<u8> = (0..samples)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 16) as i16).to_le_bytes()
+            })
+            .collect();
+        build_wav16(v.channels, v.sample_rate, &body)
+    }
+
+    #[test]
+    fn balanced_stores_long_wav_as_ogg_and_keeps_short_or_lossless_ones() {
+        let root = TestRoot::new("pack_ogg");
+        write(&root, "game.json", b"{}");
+        write(&root, "bgm/long.wav", &noise_wav_like_vector(1.5));
+        write(&root, "se/short.wav", &noise_wav_like_vector(0.5));
+        write(
+            &root,
+            "bgm/silent.wav",
+            &build_wav16(1, 44100, &vec![0; 44100 * 2 * 3]),
+        );
+        let fake = Encoders {
+            ogg: |_, _| std::fs::read(OGG_VECTOR).ok(),
+            ..Encoders::default()
+        };
+        let key = [11u8; 32];
+        let out = pack_with_encoders(root.path(), &key, &preset(Preset::Balanced), &fake).unwrap();
+        assert_eq!(conversion(&out, "bgm/long.wav"), Some("ogg"));
+        let disk: u64 = out.entries.iter().map(|e| e.plain_len).sum();
+        assert_eq!(out.report.total_plain_len, disk, "元サイズは変換前の合計");
+        assert_ne!(conversion(&out, "se/short.wav"), Some("ogg"));
+        // 無音は wav-flac の方が小さい（OGG は候補のまま捨てられる）。
+        assert_eq!(conversion(&out, "bgm/silent.wav"), Some("wav-flac"));
+        let pak = noiria_core::pak::Pak::open(out.pak, &key).unwrap();
+        assert_eq!(
+            pak.read("bgm/long.wav").unwrap(),
+            std::fs::read(OGG_VECTOR).unwrap()
+        );
+
+        let out = pack_with_encoders(root.path(), &key, &preset(Preset::Lossless), &fake).unwrap();
+        assert!(out.entries.iter().all(|e| e.conversion != Some("ogg")));
+        let mut off = preset(Preset::Compact);
+        off.compression.audio_ogg = false;
+        let out = pack_with_encoders(root.path(), &key, &off, &fake).unwrap();
+        assert!(out.entries.iter().all(|e| e.conversion != Some("ogg")));
+    }
+
+    #[test]
+    fn ogg_that_the_engine_cannot_decode_is_rejected_with_warning() {
+        let root = TestRoot::new("pack_bad_ogg");
+        write(&root, "game.json", b"{}");
+        write(&root, "bgm/long.wav", &noise_wav_like_vector(1.5));
+        let garbage = Encoders {
+            ogg: |_, _| Some(b"OggS not really".to_vec()),
+            ..Encoders::default()
+        };
+        let out = pack_with_encoders(root.path(), &[0u8; 32], &preset(Preset::Compact), &garbage)
+            .unwrap();
+        assert_ne!(conversion(&out, "bgm/long.wav"), Some("ogg"));
+        assert!(out.warnings.iter().any(|w| w.contains("bgm/long.wav")));
+    }
+
+    #[test]
+    fn ffmpeg_vorbis_output_is_decodable_and_deterministic_when_available() {
+        let rate = 22050u32;
+        let body: Vec<u8> = (0..rate * 2)
+            .flat_map(|i| {
+                let t = i as f32 / rate as f32;
+                (((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16).to_le_bytes()
+            })
+            .collect();
+        let wav = build_wav16(1, rate, &body);
+        let Some(ogg) = ffmpeg_vorbis(&wav, 6) else {
+            eprintln!("ffmpeg (libvorbis) が無いため省略");
+            return;
+        };
+        let v = noiria_core::codec::vorbis::decode(&ogg).unwrap();
+        assert_eq!((v.channels, v.sample_rate), (1, rate));
+        assert_eq!(ffmpeg_vorbis(&wav, 6), Some(ogg));
+    }
+
+    #[test]
+    fn fonts_are_subset_to_the_text_actually_used() {
+        use crate::font_subset::tests::{EMOJI, sample_font};
+        let root = TestRoot::new("pack_font");
+        write(&root, "game.json", b"{}");
+        write(&root, "scenario/a.ks", "こんにちは A".as_bytes());
+        let font = sample_font();
+        write(&root, "fonts/test.ttf", &font);
+        let key = [12u8; 32];
+        let glyph = |out: &PackOutput, c: char| {
+            let pak = noiria_core::pak::Pak::open(out.pak.clone(), &key).unwrap();
+            let f = noiria_core::font::Font::from_bytes(pak.read("fonts/test.ttf").unwrap(), 0)
+                .unwrap();
+            f.glyph_id(c)
+        };
+
+        let out = pack_dir_with(root.path(), &key, &preset(Preset::Lossless)).unwrap();
+        assert_eq!(conversion(&out, "fonts/test.ttf"), Some("font-subset"));
+        assert!(glyph(&out, 'A').is_some() && glyph(&out, 'E').is_some());
+        assert_eq!(
+            glyph(&out, EMOJI),
+            None,
+            "テキストに無い BMP 外の文字は落とす"
+        );
+
+        let mut opts = preset(Preset::Lossless);
+        opts.compression.font_extra_chars = EMOJI.to_string();
+        let out = pack_dir_with(root.path(), &key, &opts).unwrap();
+        assert!(glyph(&out, EMOJI).is_some());
+
+        opts.compression.font_subset = font_subset::Mode::Off;
+        let out = pack_dir_with(root.path(), &key, &opts).unwrap();
+        assert_eq!(conversion(&out, "fonts/test.ttf"), None);
+        let pak = noiria_core::pak::Pak::open(out.pak, &key).unwrap();
+        assert_eq!(pak.read("fonts/test.ttf").unwrap(), font);
+    }
+
+    #[test]
+    fn broken_fonts_are_stored_as_is_with_a_warning() {
+        let root = TestRoot::new("pack_bad_font");
+        write(&root, "game.json", b"{}");
+        write(&root, "fonts/broken.ttf", b"\0\x01\0\0 not a font");
+        let out = pack_dir_with(root.path(), &[0u8; 32], &preset(Preset::Lossless)).unwrap();
+        assert_eq!(conversion(&out, "fonts/broken.ttf"), None);
+        assert!(out.warnings.iter().any(|w| w.contains("fonts/broken.ttf")));
+    }
+
+    #[test]
+    fn output_does_not_depend_on_thread_scheduling() {
+        let root = TestRoot::new("pack_deterministic");
+        write(&root, "game.json", b"{}");
+        for i in 0..12 {
+            write(
+                &root,
+                &format!("bg/{i}.png"),
+                &noiria_core::codec::png::encode(40 + i, 30, &photo_rgba(40 + i, 30, 255)),
+            );
+        }
+        let a = pack_dir_with(root.path(), &[1u8; 32], &preset(Preset::Compact)).unwrap();
+        let b = pack_dir_with(root.path(), &[1u8; 32], &preset(Preset::Compact)).unwrap();
+        assert_eq!(a.pak, b.pak);
+    }
+
+    #[test]
+    fn cli_accepts_both_flag_value_forms_and_rejects_bad_values() {
+        let parse = |args: &[&str]| -> Result<CommonPackCli> {
+            let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let mut cli = CommonPackCli::default();
+            let mut i = 0;
+            while i < argv.len() {
+                anyhow::ensure!(cli.try_consume(&argv, &mut i)?, "unknown: {}", argv[i]);
+                i += 1;
+            }
+            Ok(cli)
+        };
+        let cli = parse(&[
+            "--preset=compact",
+            "--pak-format",
+            "npk1",
+            "--font-subset=jis-l1",
+            "--font-extra-chars",
+            "♪",
+            "--webp-effort=high",
+            "--jpeg-quality",
+            "80",
+            "--audio-ogg=off",
+            "--no-nimg",
+            "--no-webp",
+            "--no-flac",
+            "--game=g",
+        ])
+        .unwrap();
+        let c = &cli.compression;
+        assert_eq!(c.preset, Preset::Compact);
+        assert_eq!(c.format, PakFormat::Npk1);
+        assert_eq!(c.font_subset, font_subset::Mode::JisL1);
+        assert_eq!(c.font_extra_chars, "♪");
+        assert_eq!(c.webp_effort, Effort::High);
+        assert_eq!(c.jpeg_quality, 80);
+        assert!(!c.audio_ogg && !c.nimg && !c.webp && !c.flac);
+        assert_eq!(cli.game.as_deref(), Some(Path::new("g")));
+
+        let d = CommonPackCli::default().compression;
+        assert_eq!(
+            (d.preset, d.format, d.font_subset, d.jpeg_quality),
+            (
+                Preset::Lossless,
+                PakFormat::Npk2,
+                font_subset::Mode::Safe,
+                92
+            )
+        );
+        assert!(d.nimg && d.webp && d.flac && d.audio_ogg);
+
+        for bad in [
+            &["--preset", "max"][..],
+            &["--jpeg-quality=0"],
+            &["--jpeg-quality", "101"],
+            &["--pak-format"],
+            &["--no-webp=1"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     fn game_json_with_pack(pack: &str) -> String {

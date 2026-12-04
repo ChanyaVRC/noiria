@@ -51,3 +51,10 @@ pub(crate) fn load64(src: &[u8; 8]) -> __m128i {
     // SAFETY: `src` は 8 バイトの有効な参照。loadl_epi64 はアラインを要求しない。
     unsafe { _mm_loadl_epi64(src.as_ptr().cast()) }
 }
+
+#[inline]
+#[target_feature(enable = "avx")]
+pub(crate) fn load256_f32(src: &[f32; 8]) -> __m256 {
+    // SAFETY: `src` は 32 バイトの有効な参照。loadu はアラインを要求しない。
+    unsafe { _mm256_loadu_ps(src.as_ptr()) }
+}

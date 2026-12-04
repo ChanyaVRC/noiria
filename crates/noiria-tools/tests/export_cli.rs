@@ -6,6 +6,7 @@ use std::process::Command;
 use noiria_tools::export::{
     ExportOptions, ExportPolicy, Target, run_export, run_export_with_policy,
 };
+use noiria_tools::pack::Compression;
 use noiria_tools::testutil::TestRoot;
 
 fn write_game(root: &Path) -> PathBuf {
@@ -35,8 +36,7 @@ fn options(game_dir: &Path, out_dir: &Path, bin_windows: &Path, bin_linux: &Path
         bin_windows: Some(bin_windows.to_path_buf()),
         bin_linux: Some(bin_linux.to_path_buf()),
         exe_name: Some("demo".to_string()),
-        webp: false,
-        flac: false,
+        compression: Compression::only(false, false),
         exclude: Vec::new(),
         default_excludes: true,
         project_excludes: true,

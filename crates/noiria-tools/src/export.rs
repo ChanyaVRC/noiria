@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use noiria_core::assets::GameConfig;
 use noiria_core::pak;
 
-use crate::pack::{ExcludedEntry, PackOptions, PackedEntry, pack_dir_with};
+use crate::pack::{Compression, ExcludedEntry, PackOptions, PackedEntry, pack_dir_with};
 use crate::third_party::THIRD_PARTY_TXT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,12 +59,8 @@ pub struct ExportOptions {
     pub bin_windows: Option<PathBuf>,
     pub bin_linux: Option<PathBuf>,
     pub exe_name: Option<String>,
-    /// W8: `.png` → WebP ロスレス自動変換（小さい方を採用）を行うかどうか。
-    /// CLI の `--no-webp` で false にできる。
-    pub webp: bool,
-    /// W9: `.wav` → wav-flac (pak codec=2) 自動変換（小さい方を採用）を行うかどうか。
-    /// CLI の `--no-flac` で false にできる。
-    pub flac: bool,
+    /// pak へ格納するときの変換（`--preset` などの共通フラグ。[`Compression`]）。
+    pub compression: Compression,
     /// pak から外す glob（`noiria-export --exclude`、書式は `PackOptions::exclude`）。
     pub exclude: Vec<String>,
     /// false で `game.json` の `pack.exclude` を無視する（`--no-project-excludes`）。
@@ -394,7 +390,7 @@ pub fn run_export_with_writer(
     let (prepared_targets, skipped_targets) = preflight_targets(opts, &key, policy)?;
 
     // 出力先が game_dir 配下にあっても前回の出力を pak に詰めない。
-    let mut pack_opts = PackOptions::new(opts.webp, opts.flac);
+    let mut pack_opts = PackOptions::with_compression(opts.compression.clone());
     pack_opts.exclude = opts.exclude.clone();
     pack_opts.default_excludes = opts.default_excludes;
     pack_opts.project_excludes = opts.project_excludes;

@@ -31,9 +31,9 @@ impl AppIcon {
     /// `None`、またはデコードに失敗した場合はエンジン既定アイコンへフォールバックする
     /// （アイコンの都合で起動そのものを失敗させない）。
     ///
-    /// PNG マジックバイトだけでなく WebP（RIFF/WEBP）も見る: `noiria-tools::pack::pack_dir`
-    /// は `.png` 拡張子のエントリを（元より小さければ）中身だけ WebP へ差し替えるため
-    /// （W8）、pak/export 経由で読んだ `icon.png` の中身が WebP になっている場合がある
+    /// PNG マジックバイトだけでなく WebP（RIFF/WEBP）と NIMG も見る: `noiria-tools::pack::pack_dir`
+    /// は `.png` 拡張子のエントリを（元より小さければ）中身だけ可逆な WebP / NIMG へ差し替えるため、
+    /// pak/export 経由で読んだ `icon.png` の中身がそれらになっている場合がある
     /// （`noiria_core::assets::decode_image_bytes` と同じマジックバイト判定方針）。
     pub(crate) fn from_optional_png(icon_png: Option<&[u8]>) -> Self {
         if let Some(bytes) = icon_png {
@@ -76,6 +76,9 @@ impl AppIcon {
 fn decode_icon_bytes(bytes: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return noiria_core::codec::webp::decode_rgba(bytes);
+    }
+    if noiria_core::codec::nimg::is_nimg(bytes) {
+        return noiria_core::codec::nimg::decode_rgba(bytes);
     }
     let png = noiria_core::codec::png::decode(bytes)?;
     Ok((png.width, png.height, png.rgba))
@@ -151,6 +154,15 @@ mod tests {
         let rgba = vec![9u8, 8, 7, 255, 1, 2, 3, 128, 4, 5, 6, 0, 200, 201, 202, 255];
         let webp = noiria_core::codec::webp::encode_lossless(2, 2, &rgba).unwrap();
         let icon = AppIcon::from_optional_png(Some(&webp));
+        assert_eq!((icon.src_w, icon.src_h), (2, 2));
+        assert_eq!(icon.src_rgba, rgba);
+    }
+
+    #[test]
+    fn from_optional_png_sniffs_nimg_by_magic() {
+        let rgba = vec![9u8, 8, 7, 255, 1, 2, 3, 128, 4, 5, 6, 0, 200, 201, 202, 255];
+        let nimg = noiria_core::codec::nimg::encode(2, 2, &rgba, 1).unwrap();
+        let icon = AppIcon::from_optional_png(Some(&nimg));
         assert_eq!((icon.src_w, icon.src_h), (2, 2));
         assert_eq!(icon.src_rgba, rgba);
     }

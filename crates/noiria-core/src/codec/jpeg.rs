@@ -200,6 +200,19 @@ const ZIGZAG: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+/// `ZIGZAG` の行と列を入れ替えた位置。AVX2 の IDCT は係数ブロックを転置で受け取る
+/// （行パスの入力がそのまま列ベクトルになり、転置 1 回ぶんを省ける）。
+#[cfg(target_arch = "x86_64")]
+const ZIGZAG_T: [usize; 64] = {
+    let mut t = [0usize; 64];
+    let mut k = 0;
+    while k < 64 {
+        t[k] = (ZIGZAG[k] % 8) * 8 + ZIGZAG[k] / 8;
+        k += 1;
+    }
+    t
+};
+
 // 0.5 * cos(k * π / 16)
 const IDCT_C1: f32 = 0.490_392_64;
 const IDCT_C2: f32 = 0.461_939_77;
@@ -242,6 +255,9 @@ fn idct_1d(x0: f32, x1: f32, x2: f32, x3: f32, x4: f32, x5: f32, x6: f32, x7: f3
 }
 
 /// 8x8 逆 DCT（偶奇対称バタフライ分解 + 全 AC ゼロ短絡）。
+///
+/// 短絡は「入力 1..7 がすべて ±0」のときの完全計算と ±0 の符号しか違わないので、
+/// レベルシフト・クランプ後の u8 は短絡しない AVX2 版と一致する。
 fn idct8x8(block: &[f32; 64], out: &mut [f32; 64]) {
     let mut tmp = [0f32; 64];
     for y in 0..8 {
@@ -275,6 +291,50 @@ fn idct8x8(block: &[f32; 64], out: &mut [f32; 64]) {
     }
 }
 
+/// 係数ブロックが DC だけのとき（行パス・列パスとも短絡して全画素が同値）の画素値。
+fn dc_only_pixel(dc: f32) -> u8 {
+    level_shift(dc * IDCT_C4 * IDCT_C4)
+}
+
+fn level_shift(v: f32) -> u8 {
+    (v + 128.0).clamp(0.0, 255.0) as u8
+}
+
+fn ycbcr_to_rgba(y: u8, cb: u8, cr: u8) -> [u8; 4] {
+    let yy = y as f32;
+    let cb = cb as f32 - 128.0;
+    let cr = cr as f32 - 128.0;
+    [
+        (yy + 1.402 * cr).clamp(0.0, 255.0) as u8,
+        (yy - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0) as u8,
+        (yy + 1.772 * cb).clamp(0.0, 255.0) as u8,
+        255,
+    ]
+}
+
+/// 1 行ぶんの YCbCr → RGBA。`half` ならクロマは水平半分解像度（最近傍で倍化）。
+fn convert_row(
+    y_row: &[u8],
+    cb_row: &[u8],
+    cr_row: &[u8],
+    dst: &mut [[u8; 4]],
+    half: bool,
+    simd: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if simd {
+        // SAFETY: `simd` は AVX2 を検出したときだけ true になる（`decode_into_impl`）。
+        unsafe { avx2::convert_row(y_row, cb_row, cr_row, dst, half) };
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = simd;
+    for (px, d) in dst.iter_mut().enumerate() {
+        let cx = if half { px >> 1 } else { px };
+        *d = ycbcr_to_rgba(y_row[px], cb_row[cx], cr_row[cx]);
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Component {
     id: u8,
@@ -302,6 +362,11 @@ pub fn decode(data: &[u8]) -> Result<DecodedJpeg> {
 }
 
 pub fn decode_into(data: &[u8], rgba: &mut Vec<u8>) -> Result<(u32, u32)> {
+    decode_into_impl(data, rgba, true)
+}
+
+/// `allow_simd` が false ならスカラー経路だけを使う（SIMD 経路との差分テスト用）。
+fn decode_into_impl(data: &[u8], rgba: &mut Vec<u8>, allow_simd: bool) -> Result<(u32, u32)> {
     ensure!(
         data.len() > 4 && data[0] == 0xFF && data[1] == 0xD8,
         "JPEG SOI がありません"
@@ -439,12 +504,23 @@ pub fn decode_into(data: &[u8], rgba: &mut Vec<u8>) -> Result<(u32, u32)> {
                     &ac_tables,
                     restart_interval,
                     rgba,
+                    simd_enabled(allow_simd),
                 );
             }
             _ => {} // APPn / COM 等は無視
         }
         pos = seg_end;
     }
+}
+
+fn simd_enabled(allow_simd: bool) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return allow_simd && is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    return {
+        let _ = allow_simd;
+        false
+    };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -459,6 +535,7 @@ fn decode_scan(
     ac_tables: &[Option<Huffman>],
     restart_interval: usize,
     rgba: &mut Vec<u8>,
+    simd: bool,
 ) -> Result<(u32, u32)> {
     ensure!(width > 0 && height > 0, "画像サイズが不正");
     ensure!(
@@ -486,8 +563,12 @@ fn decode_scan(
 
     let mut br = BitReader::new(data, scan_start);
     let mut block = [0f32; 64];
-    let mut pixels = [0f32; 64];
+    let mut pixels = [0u8; 64];
     let mut mcu_count = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    let zigzag = if simd { &ZIGZAG_T } else { &ZIGZAG };
+    #[cfg(not(target_arch = "x86_64"))]
+    let zigzag = &ZIGZAG;
 
     for my in 0..mcus_y {
         for mx in 0..mcus_x {
@@ -520,6 +601,7 @@ fn decode_scan(
                         comp.dc_pred = comp.dc_pred.wrapping_add(diff);
                         block[0] = comp.dc_pred as f32 * q[0] as f32;
                         // AC
+                        let mut has_ac = false;
                         let mut k = 1usize;
                         while k < 64 {
                             let rs = ac.decode(&mut br)?;
@@ -535,19 +617,20 @@ fn decode_scan(
                             k += r;
                             ensure!(k < 64, "AC 係数が範囲外");
                             let v = extend(br.get_bits(s)?, s);
-                            block[ZIGZAG[k]] = v as f32 * q[k] as f32;
+                            block[zigzag[k]] = v as f32 * q[k] as f32;
+                            has_ac = true;
                             k += 1;
                         }
-                        idct8x8(&block, &mut pixels);
-                        // 書き込み（レベルシフト + クランプ）
+                        if has_ac {
+                            idct_block(&block, &mut pixels, simd);
+                        } else {
+                            pixels.fill(dc_only_pixel(block[0]));
+                        }
                         let ox = (mx * comp.h + bx) * 8;
                         let oy = (my * comp.v + by) * 8;
-                        for y in 0..8 {
+                        for (y, src) in pixels.as_chunks::<8>().0.iter().enumerate() {
                             let row = (oy + y) * plane_w + ox;
-                            for x in 0..8 {
-                                planes[ci][row + x] =
-                                    (pixels[y * 8 + x] + 128.0).clamp(0.0, 255.0) as u8;
-                            }
+                            planes[ci][row..row + 8].copy_from_slice(src);
                         }
                     }
                 }
@@ -576,18 +659,6 @@ fn decode_scan(
         let p_y = &planes[0];
         let p_cb = &planes[1];
         let p_cr = &planes[2];
-        #[inline(always)]
-        fn ycbcr_to_rgba(y: u8, cb: u8, cr: u8) -> [u8; 4] {
-            let yy = y as f32;
-            let cb = cb as f32 - 128.0;
-            let cr = cr as f32 - 128.0;
-            [
-                (yy + 1.402 * cr).clamp(0.0, 255.0) as u8,
-                (yy - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0) as u8,
-                (yy + 1.772 * cb).clamp(0.0, 255.0) as u8,
-                255,
-            ]
-        }
         let is_444 = comps[0].h == hmax
             && comps[0].v == vmax
             && comps[1].h == hmax
@@ -608,9 +679,7 @@ fn decode_scan(
                 let cb_row = &p_cb[py * cbw..py * cbw + width];
                 let cr_row = &p_cr[py * crw..py * crw + width];
                 let dst_row = &mut dst_pixels[py * width..(py + 1) * width];
-                for px in 0..width {
-                    dst_row[px] = ycbcr_to_rgba(y_row[px], cb_row[px], cr_row[px]);
-                }
+                convert_row(y_row, cb_row, cr_row, dst_row, false, simd);
             }
         } else if is_420 {
             for py in 0..height {
@@ -619,10 +688,7 @@ fn decode_scan(
                 let cb_row = &p_cb[cy * cbw..];
                 let cr_row = &p_cr[cy * crw..];
                 let dst_row = &mut dst_pixels[py * width..(py + 1) * width];
-                for px in 0..width {
-                    let cx = px >> 1;
-                    dst_row[px] = ycbcr_to_rgba(y_row[px], cb_row[cx], cr_row[cx]);
-                }
+                convert_row(y_row, cb_row, cr_row, dst_row, true, simd);
             }
         } else {
             for py in 0..height {
@@ -644,6 +710,216 @@ fn decode_scan(
     }
 
     Ok((width as u32, height as u32))
+}
+
+/// AC を含む係数ブロックの逆 DCT + レベルシフト。`simd` のとき `block` は転置配置（`ZIGZAG_T`）。
+fn idct_block(block: &[f32; 64], out: &mut [u8; 64], simd: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if simd {
+        // SAFETY: `simd` は AVX2 を検出したときだけ true になる（`decode_into_impl`）。
+        unsafe { avx2::idct8x8_u8(block, out) };
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = simd;
+    let mut pixels = [0f32; 64];
+    idct8x8(block, &mut pixels);
+    for (d, &p) in out.iter_mut().zip(&pixels) {
+        *d = level_shift(p);
+    }
+}
+
+/// スカラー版と同じ演算順の f32 演算（FMA 融合なし）で 8 列/8 行を並列に処理する。
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::*;
+
+    use super::{IDCT_C1, IDCT_C2, IDCT_C3, IDCT_C4, IDCT_C5, IDCT_C6, IDCT_C7};
+    use crate::x86::{load64, load256_f32, store256};
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn idct_1d(x: [__m256; 8]) -> [__m256; 8] {
+        let c = |v: f32| _mm256_set1_ps(v);
+        let mul = |a: __m256, k: f32| _mm256_mul_ps(a, c(k));
+        let t0 = mul(_mm256_add_ps(x[0], x[4]), IDCT_C4);
+        let t1 = mul(_mm256_sub_ps(x[0], x[4]), IDCT_C4);
+        let t2 = _mm256_add_ps(mul(x[2], IDCT_C2), mul(x[6], IDCT_C6));
+        let t3 = _mm256_sub_ps(mul(x[2], IDCT_C6), mul(x[6], IDCT_C2));
+        let e0 = _mm256_add_ps(t0, t2);
+        let e1 = _mm256_add_ps(t1, t3);
+        let e2 = _mm256_sub_ps(t1, t3);
+        let e3 = _mm256_sub_ps(t0, t2);
+        let o0 = _mm256_add_ps(
+            _mm256_add_ps(
+                _mm256_add_ps(mul(x[1], IDCT_C1), mul(x[3], IDCT_C3)),
+                mul(x[5], IDCT_C5),
+            ),
+            mul(x[7], IDCT_C7),
+        );
+        let o1 = _mm256_sub_ps(
+            _mm256_sub_ps(
+                _mm256_sub_ps(mul(x[1], IDCT_C3), mul(x[3], IDCT_C7)),
+                mul(x[5], IDCT_C1),
+            ),
+            mul(x[7], IDCT_C5),
+        );
+        let o2 = _mm256_add_ps(
+            _mm256_add_ps(
+                _mm256_sub_ps(mul(x[1], IDCT_C5), mul(x[3], IDCT_C1)),
+                mul(x[5], IDCT_C7),
+            ),
+            mul(x[7], IDCT_C3),
+        );
+        let o3 = _mm256_sub_ps(
+            _mm256_add_ps(
+                _mm256_sub_ps(mul(x[1], IDCT_C7), mul(x[3], IDCT_C5)),
+                mul(x[5], IDCT_C3),
+            ),
+            mul(x[7], IDCT_C1),
+        );
+        [
+            _mm256_add_ps(e0, o0),
+            _mm256_add_ps(e1, o1),
+            _mm256_add_ps(e2, o2),
+            _mm256_add_ps(e3, o3),
+            _mm256_sub_ps(e3, o3),
+            _mm256_sub_ps(e2, o2),
+            _mm256_sub_ps(e1, o1),
+            _mm256_sub_ps(e0, o0),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn transpose(r: [__m256; 8]) -> [__m256; 8] {
+        let t0 = _mm256_unpacklo_ps(r[0], r[1]);
+        let t1 = _mm256_unpackhi_ps(r[0], r[1]);
+        let t2 = _mm256_unpacklo_ps(r[2], r[3]);
+        let t3 = _mm256_unpackhi_ps(r[2], r[3]);
+        let t4 = _mm256_unpacklo_ps(r[4], r[5]);
+        let t5 = _mm256_unpackhi_ps(r[4], r[5]);
+        let t6 = _mm256_unpacklo_ps(r[6], r[7]);
+        let t7 = _mm256_unpackhi_ps(r[6], r[7]);
+        let s0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+        let s1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+        let s2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+        let s3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+        let s4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+        let s5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+        let s6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+        let s7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+        [
+            _mm256_permute2f128_ps::<0x20>(s0, s4),
+            _mm256_permute2f128_ps::<0x20>(s1, s5),
+            _mm256_permute2f128_ps::<0x20>(s2, s6),
+            _mm256_permute2f128_ps::<0x20>(s3, s7),
+            _mm256_permute2f128_ps::<0x31>(s0, s4),
+            _mm256_permute2f128_ps::<0x31>(s1, s5),
+            _mm256_permute2f128_ps::<0x31>(s2, s6),
+            _mm256_permute2f128_ps::<0x31>(s3, s7),
+        ]
+    }
+
+    /// レベルシフト + [0, 255] クランプ + 切り捨て（スカラー版 `level_shift` と同じ）。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn level_shift(v: __m256) -> __m256i {
+        let v = _mm256_add_ps(v, _mm256_set1_ps(128.0));
+        let v = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), _mm256_set1_ps(255.0));
+        _mm256_cvttps_epi32(v)
+    }
+
+    /// 4 行（各 8 個の i32、値域 0..=255）を行順の 32 バイトへ詰める。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn pack_rows(r: &[__m256i]) -> __m256i {
+        let p01 = _mm256_packs_epi32(r[0], r[1]);
+        let p23 = _mm256_packs_epi32(r[2], r[3]);
+        let bytes = _mm256_packus_epi16(p01, p23);
+        _mm256_permutevar8x32_epi32(bytes, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+    }
+
+    /// `block` は転置配置（`block[x * 8 + y]`）の係数。`out` は行順の画素。
+    #[target_feature(enable = "avx2")]
+    pub(super) fn idct8x8_u8(block: &[f32; 64], out: &mut [u8; 64]) {
+        let (cols, _) = block.as_chunks::<8>();
+        let x: [__m256; 8] = std::array::from_fn(|k| load256_f32(&cols[k]));
+        // 行パス: レーン = 行。出力 r[j] は中間結果の列 j。
+        let r = idct_1d(x);
+        // 列パス: 中間結果の行 k をレーン = 列で並べ、出力 o[m] が出力の行 m になる。
+        let o = idct_1d(transpose(r));
+        let px = o.map(|v| level_shift(v));
+        let (halves, _) = out.as_chunks_mut::<32>();
+        store256(&mut halves[0], pack_rows(&px[..4]));
+        store256(&mut halves[1], pack_rows(&px[4..]));
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn widen8(v: __m128i) -> __m256 {
+        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v))
+    }
+
+    /// 8 画素ぶんの YCbCr → RGBA（スカラー版 `ycbcr_to_rgba` と同じ演算順）。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn ycbcr8(y: __m256, cb: __m256, cr: __m256) -> __m256i {
+        let c = |v: f32| _mm256_set1_ps(v);
+        let cb = _mm256_sub_ps(cb, c(128.0));
+        let cr = _mm256_sub_ps(cr, c(128.0));
+        let clamp = |v: __m256| {
+            _mm256_cvttps_epi32(_mm256_min_ps(
+                _mm256_max_ps(v, _mm256_setzero_ps()),
+                c(255.0),
+            ))
+        };
+        let r = clamp(_mm256_add_ps(y, _mm256_mul_ps(c(1.402), cr)));
+        let g = clamp(_mm256_sub_ps(
+            _mm256_sub_ps(y, _mm256_mul_ps(c(0.344136), cb)),
+            _mm256_mul_ps(c(0.714136), cr),
+        ));
+        let b = clamp(_mm256_add_ps(y, _mm256_mul_ps(c(1.772), cb)));
+        let rgb = _mm256_or_si256(
+            _mm256_or_si256(r, _mm256_slli_epi32::<8>(g)),
+            _mm256_slli_epi32::<16>(b),
+        );
+        _mm256_or_si256(rgb, _mm256_set1_epi32(0xFF00_0000u32 as i32))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn convert_row(
+        y_row: &[u8],
+        cb_row: &[u8],
+        cr_row: &[u8],
+        dst: &mut [[u8; 4]],
+        half: bool,
+    ) {
+        let dup = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+        let half8 = |row: &[u8], x: usize| {
+            let w = u32::from_le_bytes(row[x / 2..x / 2 + 4].try_into().unwrap());
+            let v = _mm256_cvtepu8_epi32(_mm_cvtsi32_si128(w as i32));
+            _mm256_cvtepi32_ps(_mm256_permutevar8x32_epi32(v, dup))
+        };
+        let full8 = |row: &[u8], x: usize| widen8(load64(row[x..x + 8].try_into().unwrap()));
+        let (groups, _) = dst.as_chunks_mut::<8>();
+        let n = groups.len() * 8;
+        for (i, group) in groups.iter_mut().enumerate() {
+            let x = i * 8;
+            let yv = full8(y_row, x);
+            let (cb, cr) = if half {
+                (half8(cb_row, x), half8(cr_row, x))
+            } else {
+                (full8(cb_row, x), full8(cr_row, x))
+            };
+            let out: &mut [u8; 32] = group.as_flattened_mut().try_into().unwrap();
+            store256(out, ycbcr8(yv, cb, cr));
+        }
+        for (px, d) in dst.iter_mut().enumerate().skip(n) {
+            let cx = if half { px >> 1 } else { px };
+            *d = super::ycbcr_to_rgba(y_row[px], cb_row[cx], cr_row[cx]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -902,5 +1178,112 @@ mod tests {
         payload.extend_from_slice(&[0u8; 255]);
         assert_eq!(payload.len(), 278);
         assert!(decode(&payload).is_err());
+    }
+
+    // --- AVX2 経路とスカラー経路の完全一致（ビット単位） ---
+
+    fn lcg(seed: &mut u64) -> u32 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 33) as u32
+    }
+
+    #[test]
+    fn dc_only_pixel_matches_full_scalar_idct() {
+        for dc in (-2048..=2047).step_by(7) {
+            let mut block = [0f32; 64];
+            block[0] = dc as f32 * 3.0;
+            let mut out = [0u8; 64];
+            idct_block(&block, &mut out, false);
+            assert!(out.iter().all(|&p| p == dc_only_pixel(block[0])), "dc={dc}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_idct_matches_scalar_on_random_sparse_blocks() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 1u64;
+        for case in 0..20_000 {
+            let mut natural = [0f32; 64];
+            let nnz = [1usize, 2, 3, 8, 64][case % 5];
+            for _ in 0..nnz {
+                let k = (lcg(&mut seed) % 64) as usize;
+                let v = (lcg(&mut seed) % 2048) as i32 - 1024;
+                let q = 1 + (lcg(&mut seed) % 64) as i32;
+                natural[ZIGZAG[k]] = v as f32 * q as f32;
+            }
+            let mut transposed = [0f32; 64];
+            for (k, &v) in natural.iter().enumerate() {
+                transposed[(k % 8) * 8 + k / 8] = v;
+            }
+            let mut slow = [0u8; 64];
+            let mut fast = [0u8; 64];
+            idct_block(&natural, &mut slow, false);
+            idct_block(&transposed, &mut fast, true);
+            assert_eq!(fast, slow, "case={case}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_color_conversion_matches_scalar_for_444_and_420_rows() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 2u64;
+        for width in 1..=67usize {
+            let y: Vec<u8> = (0..width).map(|_| lcg(&mut seed) as u8).collect();
+            let cb: Vec<u8> = (0..width + 8).map(|_| lcg(&mut seed) as u8).collect();
+            let cr: Vec<u8> = (0..width + 8).map(|_| lcg(&mut seed) as u8).collect();
+            for half in [false, true] {
+                let mut slow = vec![[0u8; 4]; width];
+                let mut fast = vec![[0u8; 4]; width];
+                convert_row(&y, &cb, &cr, &mut slow, half, false);
+                convert_row(&y, &cb, &cr, &mut fast, half, true);
+                assert_eq!(fast, slow, "width={width} half={half}");
+            }
+        }
+    }
+
+    #[test]
+    fn simd_and_scalar_decoders_produce_identical_rgba() {
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for (w, h) in [
+            (1u32, 1u32),
+            (7, 9),
+            (17, 13),
+            (33, 17),
+            (64, 64),
+            (200, 150),
+        ] {
+            for quality in [40u8, 92, 100] {
+                let rgb: Vec<u8> = gradient_rgb(w, h)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| v ^ ((i * 37 % 23) as u8))
+                    .collect();
+                let mut jpg = Vec::new();
+                JpegEncoder::new_with_quality(&mut jpg, quality)
+                    .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+                    .unwrap();
+                cases.push(jpg);
+                cases.push(jpeg_bytes(w, h, image::ExtendedColorType::L8, quality));
+            }
+        }
+        for hv in [[0x22, 0x11, 0x11], [0x11, 0x11, 0x11], [0x21, 0x11, 0x11]] {
+            cases.push(flat_jpeg(hv));
+        }
+        for (i, jpg) in cases.iter().enumerate() {
+            let mut fast = Vec::new();
+            let mut slow = Vec::new();
+            let a = decode_into_impl(jpg, &mut fast, true).unwrap();
+            let b = decode_into_impl(jpg, &mut slow, false).unwrap();
+            assert_eq!(a, b, "case={i}");
+            assert!(fast == slow, "case={i}: RGBA が一致しない");
+        }
     }
 }

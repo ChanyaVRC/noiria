@@ -1,8 +1,9 @@
-//! NPK1 — 自作の暗号化 pak フォーマット（W6: 配布対応）。
+//! NPK — 自作の暗号化 pak フォーマット。書き出しの既定は NPK2、読み込みは NPK2 と旧形式 NPK1 の
+//! 両方に対応する（`PakFormat`。マジックで自動判別）。両形式はレイアウトが同じで暗号だけが異なる。
 //!
 //! ## 脅威モデルとスコープ
-//! ChaCha20 (RFC 8439, `crypto` モジュール) でエントリ本体とインデックス（＝ファイル名一覧）を
-//! 両方暗号化する。**Poly1305 等の MAC は実装しない**（ユーザー承認済みのスコープ外判断）。
+//! エントリ本体とインデックス（＝ファイル名一覧）を両方暗号化する。暗号は NPK2 が AES-256-CTR
+//! (`crypto::aes`)、NPK1 が ChaCha20 (RFC 8439)。**MAC は実装しない**（ユーザー承認済みのスコープ外判断）。
 //! 想定脅威は「エクスプローラでゲームフォルダを開いて画像/音声を気軽に抜き出す」程度の
 //! カジュアルな抜き出し抑止であり、意図的な改ざんに対する耐タンパー性は目的にしていない。
 //! 整合性検査は各エントリの CRC32（展開後の平文に対して計算）で十分とする —
@@ -15,10 +16,10 @@
 //! すべての複数バイト整数はリトルエンディアン。
 //!
 //! ### ヘッダ (48 バイト固定)
-//! - `magic: [u8; 4]` = `b"NPK1"`
-//! - `version: u16` = 1
+//! - `magic: [u8; 4]` = `b"NPK2"`（NPK1 は `b"NPK1"`）
+//! - `version: u16` = 2（NPK1 は 1）
 //! - `flags: u16` = 0（予約）
-//! - `key_check: [u8; 8]` = `ChaCha20(key, nonce=[0;12], counter=0)` キーストリームの先頭 8 バイト
+//! - `key_check: [u8; 8]` = nonce 全ゼロ・オフセット 0 のキーストリームの先頭 8 バイト
 //!   （平文は関与しない、鍵の妥当性だけを見る値）。open() 時に再計算して不一致なら「鍵が違う」と
 //!   明確に報告する。
 //! - `index_ofs: u64` / `index_len: u64`（ディスク上サイズ）/ `index_plain_len: u64`（展開後サイズ）
@@ -28,12 +29,12 @@
 //! - 残り 4 バイトは予約（ゼロ埋め）
 //!
 //! ### エントリ本体
-//! 各ファイルは「(必要なら) DEFLATE 圧縮 → ChaCha20 暗号化」した後、ヘッダ直後から連続して
+//! 各ファイルは「(必要なら) 圧縮 → 暗号化」した後、ヘッダ直後から連続して
 //! 詰める（パディングなし。境界は各エントリの `offset`/`stored_len` で管理する）。
 //!
 //! ### インデックス
 //! エントリテーブルを独自のコンパクトなバイナリ形式（後述）でシリアライズし、
-//! 生 DEFLATE (`codec::deflate::deflate_compress`) で圧縮してから ChaCha20 で暗号化する
+//! 生 DEFLATE (`codec::deflate::deflate_compress`) で圧縮してから暗号化する
 //! （ファイル名一覧を秘匿するため）。**zlib ラッパではなく raw DEFLATE を使う**理由:
 //! エントリ・インデックスとも既に CRC32 で整合性を見ているため、zlib の adler32 ヘッダは
 //! 冗長なオーバーヘッドでしかない。
@@ -43,10 +44,11 @@
 //! `plain_len: u64` + `codec: u8` + `crc32: u32` + `entry_id: u64`。
 //!
 //! ### nonce 設計
-//! 12 バイト = 4 バイト固定タグ `b"NPK1"` + 8 バイト `entry_id` (LE)。カウンタは各エントリ
-//! （インデックスも含む）ごとに 0 から始まる（エントリ内バイトオフセット `ofs` は
-//! `counter = ofs/64`, ブロック内オフセット `ofs%64` に対応する）。これにより
-//! `PakEntryReader` は先頭から復号せずに任意オフセットへシークできる。
+//! 12 バイト = 4 バイト固定タグ（マジックと同じ `b"NPK2"` / `b"NPK1"`）+ 8 バイト `entry_id` (LE)。
+//! キーストリームは各エントリ（インデックスも含む）ごとにオフセット 0 から始まり、エントリ内
+//! バイトオフセット `ofs` からブロックカウンタを直接導出する（NPK2 は `ofs/16` を 32bit BE、
+//! NPK1 は `ofs/64` を 32bit LE のカウンタとする。NPK2 のエントリ 1 つは 64 GiB 未満）。
+//! これにより `PakEntryReader` は先頭から復号せずに任意オフセットへシークできる。
 //! インデックス自身は実エントリ（`0..N`）と衝突しない `entry_id = u64::MAX` を使う。
 //! ヘッダの `key_check` だけは nonce 全ゼロ固定（entry_id 由来ではない別枠の検査値）。
 //!
@@ -70,8 +72,6 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail, ensure};
 
-const MAGIC: &[u8; 4] = b"NPK1";
-const VERSION: u16 = 1;
 const HEADER_LEN: usize = 48;
 
 pub const CODEC_STORED: u8 = 0;
@@ -91,16 +91,56 @@ pub fn is_precompressed_ext(path: &str) -> bool {
     EXTS.contains(&ext.as_str())
 }
 
-fn entry_nonce(entry_id: u64) -> [u8; 12] {
-    let mut n = [0u8; 12];
-    n[0..4].copy_from_slice(MAGIC);
-    n[4..12].copy_from_slice(&entry_id.to_le_bytes());
-    n
+/// pak の形式。レイアウト（ヘッダ・インデックス・コーデック）は共通で、暗号だけが異なる。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PakFormat {
+    /// ChaCha20。旧形式（読み込みは引き続き対応）。
+    Npk1,
+    /// AES-256-CTR（x86_64 では AES-NI で復号する）。
+    #[default]
+    Npk2,
 }
 
-fn key_check_value(key: &[u8; 32]) -> [u8; 8] {
-    let ks = crate::crypto::block(key, &[0u8; 12], 0);
-    [ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], ks[6], ks[7]]
+impl PakFormat {
+    fn magic(self) -> &'static [u8; 4] {
+        match self {
+            Self::Npk1 => b"NPK1",
+            Self::Npk2 => b"NPK2",
+        }
+    }
+
+    fn version(self) -> u16 {
+        match self {
+            Self::Npk1 => 1,
+            Self::Npk2 => 2,
+        }
+    }
+
+    fn from_magic(magic: &[u8]) -> Option<Self> {
+        [Self::Npk1, Self::Npk2]
+            .into_iter()
+            .find(|f| f.magic() == magic)
+    }
+
+    fn entry_nonce(self, entry_id: u64) -> [u8; 12] {
+        let mut n = [0u8; 12];
+        n[0..4].copy_from_slice(self.magic());
+        n[4..12].copy_from_slice(&entry_id.to_le_bytes());
+        n
+    }
+
+    fn apply_keystream(self, key: &[u8; 32], nonce: &[u8; 12], byte_offset: u64, data: &mut [u8]) {
+        match self {
+            Self::Npk1 => crate::crypto::apply_keystream(key, nonce, byte_offset, data),
+            Self::Npk2 => crate::crypto::aes::apply_keystream(key, nonce, byte_offset, data),
+        }
+    }
+
+    fn key_check_value(self, key: &[u8; 32]) -> [u8; 8] {
+        let mut v = [0u8; 8];
+        self.apply_keystream(key, &[0u8; 12], 0, &mut v);
+        v
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -166,6 +206,7 @@ fn write_index_entry(out: &mut Vec<u8>, path: &str, e: &IndexEntry) {
 }
 
 fn build_header(
+    format: PakFormat,
     key: &[u8; 32],
     index_ofs: u64,
     index_len: u64,
@@ -173,10 +214,10 @@ fn build_header(
     index_crc32: u32,
 ) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
-    h[0..4].copy_from_slice(MAGIC);
-    h[4..6].copy_from_slice(&VERSION.to_le_bytes());
+    h[0..4].copy_from_slice(format.magic());
+    h[4..6].copy_from_slice(&format.version().to_le_bytes());
     h[6..8].copy_from_slice(&0u16.to_le_bytes()); // flags
-    h[8..16].copy_from_slice(&key_check_value(key));
+    h[8..16].copy_from_slice(&format.key_check_value(key));
     h[16..24].copy_from_slice(&index_ofs.to_le_bytes());
     h[24..32].copy_from_slice(&index_len.to_le_bytes());
     h[32..40].copy_from_slice(&index_plain_len.to_le_bytes());
@@ -185,14 +226,14 @@ fn build_header(
     h
 }
 
-/// `(相対パス, 平文バイト列)` の一覧から NPK1 pak バイト列を構築する。
-/// `noiria-tools` の `pack::pack_dir` から呼ばれる。拡張子ベースの stored/DEFLATE
-/// 自動選択のみを行う（`build_with_special_codec(entries, key, |_, _| None)` の薄いラッパ）。
+/// `(相対パス, 平文バイト列)` の一覧から既定形式 (NPK2) の pak バイト列を構築する。
+/// 拡張子ベースの stored/DEFLATE 自動選択のみを行う
+/// （`build_with_special_codec(entries, key, PakFormat::default(), |_, _| None)` の薄いラッパ）。
 pub fn build(entries: Vec<(String, Vec<u8>)>, key: &[u8; 32]) -> (Vec<u8>, PackReport) {
-    build_with_special_codec(entries, key, |_, _| None)
+    build_with_special_codec(entries, key, PakFormat::default(), |_, _| None)
 }
 
-/// `build` の一般化版。各エントリに対して先に `special(path, plain)` を呼び出し、
+/// `build` の一般化版（`format` で NPK2 / NPK1 を選ぶ）。各エントリに対して先に `special(path, plain)` を呼び出し、
 /// `Some((codec, stored_bytes))` が返ればそれをそのまま採用する（`stored_bytes` は
 /// 追加の DEFLATE 圧縮をせずそのまま格納する。呼び出し側が既にエンコード済みという契約）。
 /// `None` の場合は従来どおり拡張子ベースの stored/DEFLATE 自動選択
@@ -206,6 +247,7 @@ pub fn build(entries: Vec<(String, Vec<u8>)>, key: &[u8; 32]) -> (Vec<u8>, PackR
 pub fn build_with_special_codec(
     entries: Vec<(String, Vec<u8>)>,
     key: &[u8; 32],
+    format: PakFormat,
     mut special: impl FnMut(&str, &[u8]) -> Option<(u8, Vec<u8>)>,
 ) -> (Vec<u8>, PackReport) {
     // ヘッダ分の 48 バイトを空けておき、エントリ本体はその後ろへ直接追記する（別の Vec に
@@ -221,7 +263,7 @@ pub fn build_with_special_codec(
     for (entry_id, (path, plain)) in entries.into_iter().enumerate() {
         let entry_id = entry_id as u64;
         total_plain_len += plain.len() as u64;
-        let crc = crate::codec::png::crc32(&plain);
+        let crc = crate::crc32::crc32(&plain);
         let (codec, stored_bytes) = match special(&path, &plain) {
             Some(r) => r,
             None => compress_for_entry(&path, &plain),
@@ -236,8 +278,7 @@ pub fn build_with_special_codec(
             _ => unreachable!("special/compress_for_entry は 0/1/2 以外を返さない"),
         }
         let mut cipher = stored_bytes;
-        let nonce = entry_nonce(entry_id);
-        crate::crypto::apply_keystream(key, &nonce, 0, &mut cipher);
+        format.apply_keystream(key, &format.entry_nonce(entry_id), 0, &mut cipher);
         let offset = out.len() as u64;
         let stored_len = cipher.len() as u64;
         out.extend_from_slice(&cipher);
@@ -260,15 +301,20 @@ pub fn build_with_special_codec(
         write_index_entry(&mut index_plain, path, e);
     }
     let index_plain_len = index_plain.len() as u64;
-    let index_crc32 = crate::codec::png::crc32(&index_plain);
+    let index_crc32 = crate::crc32::crc32(&index_plain);
     let mut index_cipher = crate::codec::deflate::deflate_compress(&index_plain);
-    let index_nonce = entry_nonce(INDEX_ENTRY_ID);
-    crate::crypto::apply_keystream(key, &index_nonce, 0, &mut index_cipher);
+    format.apply_keystream(
+        key,
+        &format.entry_nonce(INDEX_ENTRY_ID),
+        0,
+        &mut index_cipher,
+    );
     let index_ofs = out.len() as u64;
     let index_len = index_cipher.len() as u64;
 
     out.extend_from_slice(&index_cipher);
     out[..HEADER_LEN].copy_from_slice(&build_header(
+        format,
         key,
         index_ofs,
         index_len,
@@ -483,16 +529,17 @@ impl PakSource {
     }
 }
 
-/// 開いた NPK1 pak。`Pak::open` はメモリ上のバイト列、`Pak::open_file` はファイルハンドルから
+/// 開いた pak（NPK2 / NPK1）。`Pak::open` はメモリ上のバイト列、`Pak::open_file` はファイルハンドルから
 /// 必要な範囲だけをオンデマンドで読み出す（アーカイブ全体を RAM に常駐させない）。
 pub struct Pak {
     source: Arc<PakSource>,
+    format: PakFormat,
     key: [u8; 32],
     entries: HashMap<String, IndexEntry>,
 }
 
 impl Pak {
-    /// pak バイト列と鍵から開く。マジック/バージョン/鍵検証を行い、インデックスを
+    /// pak バイト列と鍵から開く。マジックで NPK2 / NPK1 を判別し、バージョン/鍵検証を行い、インデックスを
     /// 復号・展開・パースする。鍵が違う場合は明確なエラーを返す（パースエラーと区別できる）。
     pub fn open(data: Vec<u8>, key: &[u8; 32]) -> Result<Self> {
         Self::open_source(PakSource::Memory(data), key)
@@ -525,17 +572,15 @@ impl Pak {
         source
             .read_exact_at(0, &mut header)
             .context("pak ヘッダの読み込みに失敗しました")?;
-        ensure!(
-            &header[0..4] == MAGIC,
-            "NPK1 形式ではありません（マジックバイト不一致）"
-        );
+        let format = PakFormat::from_magic(&header[0..4])
+            .context("NPK2/NPK1 形式ではありません（マジックバイト不一致）")?;
         let version = u16::from_le_bytes([header[4], header[5]]);
         ensure!(
-            version == VERSION,
+            version == format.version(),
             "対応していない pak バージョンです: {version}"
         );
 
-        let expected = key_check_value(key);
+        let expected = format.key_check_value(key);
         ensure!(
             header[8..16] == expected,
             "鍵が違います。この pak を復号できません（key_check 不一致）"
@@ -563,8 +608,12 @@ impl Pak {
         source
             .read_exact_at(index_ofs, &mut index_cipher)
             .context("index の読み込みに失敗しました（壊れた pak）")?;
-        let index_nonce = entry_nonce(INDEX_ENTRY_ID);
-        crate::crypto::apply_keystream(key, &index_nonce, 0, &mut index_cipher);
+        format.apply_keystream(
+            key,
+            &format.entry_nonce(INDEX_ENTRY_ID),
+            0,
+            &mut index_cipher,
+        );
         let index_plain =
             crate::codec::inflate::inflate_limited(&index_cipher, index_plain_len as usize)
                 .context("index の展開に失敗しました（壊れた pak）")?;
@@ -573,16 +622,21 @@ impl Pak {
             "index の展開後サイズが一致しません（壊れた pak）"
         );
         ensure!(
-            index_crc32 == 0 || crate::codec::png::crc32(&index_plain) == index_crc32,
+            index_crc32 == 0 || crate::crc32::crc32(&index_plain) == index_crc32,
             "index の CRC32 が一致しません（壊れた pak）"
         );
 
         let entries = parse_index(&index_plain)?;
         Ok(Self {
             source: Arc::new(source),
+            format,
             key: *key,
             entries,
         })
+    }
+
+    pub fn format(&self) -> PakFormat {
+        self.format
     }
 
     pub fn exists(&self, path: &str) -> bool {
@@ -639,8 +693,8 @@ impl Pak {
         self.source
             .read_exact_at(e.offset, &mut buf)
             .with_context(|| format!("pak エントリの読み込みに失敗しました: {path}"))?;
-        let nonce = entry_nonce(e.entry_id);
-        crate::crypto::apply_keystream(&self.key, &nonce, 0, &mut buf);
+        let nonce = self.format.entry_nonce(e.entry_id);
+        self.format.apply_keystream(&self.key, &nonce, 0, &mut buf);
 
         // 索引が申告する展開後サイズを超えて展開させない（圧縮爆弾対策）。
         let plain_limit = usize::try_from(e.plain_len).unwrap_or(usize::MAX);
@@ -656,7 +710,7 @@ impl Pak {
             plain.len() as u64 == e.plain_len,
             "pak エントリの展開後サイズが不一致です（破損の可能性）: {path}"
         );
-        let crc = crate::codec::png::crc32(&plain);
+        let crc = crate::crc32::crc32(&plain);
         ensure!(
             crc == e.crc32,
             "pak エントリの CRC32 が不一致です（破損の可能性）: {path}"
@@ -691,15 +745,16 @@ impl Pak {
         Ok(EntryCursor {
             base_offset: e.offset,
             stored_len: e.stored_len,
+            format: self.format,
             key: self.key,
-            nonce: entry_nonce(e.entry_id),
+            nonce: self.format.entry_nonce(e.entry_id),
             len: e.plain_len,
             pos: 0,
         })
     }
 
-    /// 無圧縮 (codec=0) エントリをシーク可能に読むリーダーを作る。ChaCha20 のカウンタ
-    /// シーク性を使い、先頭から復号せずに任意オフセットの読み出しができる。
+    /// 無圧縮 (codec=0) エントリをシーク可能に読むリーダーを作る。CTR 型ストリーム暗号の
+    /// カウンタシーク性を使い、先頭から復号せずに任意オフセットの読み出しができる。
     /// 圧縮エントリ (codec=1) には使えない（圧縮ストリームは途中から展開できないため）。
     pub fn entry_reader(&self, path: &str) -> Result<PakEntryReader<'_>> {
         let cursor = self.entry_cursor(path)?;
@@ -723,6 +778,7 @@ impl Pak {
 struct EntryCursor {
     base_offset: u64,
     stored_len: u64,
+    format: PakFormat,
     key: [u8; 32],
     nonce: [u8; 12],
     len: u64,
@@ -746,7 +802,8 @@ impl EntryCursor {
         if n == 0 {
             return Ok(0);
         }
-        crate::crypto::apply_keystream(&self.key, &self.nonce, self.pos, &mut buf[..n]);
+        self.format
+            .apply_keystream(&self.key, &self.nonce, self.pos, &mut buf[..n]);
         self.pos += n as u64;
         Ok(n)
     }
@@ -768,7 +825,7 @@ impl EntryCursor {
     }
 }
 
-/// `Pak` の 1 エントリ（無圧縮のみ）をシーク可能に読み出すリーダー。ChaCha20 のカウンタは
+/// `Pak` の 1 エントリ（無圧縮のみ）をシーク可能に読み出すリーダー。暗号のブロックカウンタは
 /// エントリ内バイトオフセットから直接導出するので、`seek()` しても先頭からの再復号は不要。
 pub struct PakEntryReader<'a> {
     source: &'a PakSource,
@@ -1107,10 +1164,11 @@ mod tests {
         let precoded = b"XX".to_vec(); // hook が返す「既にエンコード済み」の中身（内容は任意）
         let entries = vec![("fake.wav".to_string(), plain.clone())];
         let key = test_key();
-        let (bytes, report) = build_with_special_codec(entries, &key, |path, _data| {
-            assert_eq!(path, "fake.wav");
-            Some((CODEC_WAV_FLAC, precoded.clone()))
-        });
+        let (bytes, report) =
+            build_with_special_codec(entries, &key, PakFormat::default(), |path, _data| {
+                assert_eq!(path, "fake.wav");
+                Some((CODEC_WAV_FLAC, precoded.clone()))
+            });
         assert_eq!(report.flac_converted_count, 1);
         assert_eq!(
             report.flac_bytes_saved,
@@ -1128,7 +1186,8 @@ mod tests {
         let text = "same text repeated ".repeat(200);
         let entries = vec![("scenario/x.ks".to_string(), text.clone().into_bytes())];
         let key = test_key();
-        let (bytes, report) = build_with_special_codec(entries, &key, |_, _| None);
+        let (bytes, report) =
+            build_with_special_codec(entries, &key, PakFormat::default(), |_, _| None);
         assert_eq!(report.codec_deflate_count, 1);
         assert_eq!(report.flac_converted_count, 0);
         let pak = Pak::open(bytes, &key).unwrap();
@@ -1137,11 +1196,12 @@ mod tests {
 
     #[test]
     fn build_matches_build_with_special_codec_none_hook() {
-        // build() は build_with_special_codec(..., |_, _| None) の薄いラッパであることの回帰確認。
+        // build() は build_with_special_codec(.., PakFormat::default(), |_, _| None) の薄いラッパであることの回帰確認。
         let entries = vec![("a.txt".to_string(), b"hello world".to_vec())];
         let key = test_key();
         let (bytes_a, report_a) = build(entries.clone(), &key);
-        let (bytes_b, report_b) = build_with_special_codec(entries, &key, |_, _| None);
+        let (bytes_b, report_b) =
+            build_with_special_codec(entries, &key, PakFormat::default(), |_, _| None);
         assert_eq!(bytes_a, bytes_b);
         assert_eq!(report_a.codec_stored_count, report_b.codec_stored_count);
         assert_eq!(report_a.codec_deflate_count, report_b.codec_deflate_count);
@@ -1166,8 +1226,9 @@ mod tests {
         let expected_plain = b"PFX!SFX!".to_vec();
         let entries = vec![("bgm/x.wav".to_string(), expected_plain.clone())];
         let key = test_key();
-        let (bytes, _) =
-            build_with_special_codec(entries, &key, |_, _| Some((CODEC_WAV_FLAC, blob.clone())));
+        let (bytes, _) = build_with_special_codec(entries, &key, PakFormat::default(), |_, _| {
+            Some((CODEC_WAV_FLAC, blob.clone()))
+        });
         let pak = Pak::open(bytes, &key).unwrap();
         assert_eq!(pak.read("bgm/x.wav").unwrap(), expected_plain);
     }
@@ -1175,11 +1236,20 @@ mod tests {
     // R1: 外部入力（壊れた/細工された pak・鍵）の堅牢化
     // -----------------------------------------------------------------
 
+    fn format_of(bytes: &[u8]) -> PakFormat {
+        PakFormat::from_magic(&bytes[0..4]).unwrap()
+    }
+
+    fn crypt_index(bytes: &[u8], key: &[u8; 32], data: &mut [u8]) {
+        let f = format_of(bytes);
+        f.apply_keystream(key, &f.entry_nonce(INDEX_ENTRY_ID), 0, data);
+    }
+
     fn index_plain_of(bytes: &[u8], key: &[u8; 32]) -> Vec<u8> {
         let ofs = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
         let len = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
         let mut c = bytes[ofs..ofs + len].to_vec();
-        crate::crypto::apply_keystream(key, &entry_nonce(INDEX_ENTRY_ID), 0, &mut c);
+        crypt_index(bytes, key, &mut c);
         crate::codec::inflate::inflate(&c).unwrap()
     }
 
@@ -1189,7 +1259,7 @@ mod tests {
         let mut plain = index_plain_of(bytes, key);
         f(&mut plain);
         let mut c = crate::codec::deflate::deflate_compress(&plain);
-        crate::crypto::apply_keystream(key, &entry_nonce(INDEX_ENTRY_ID), 0, &mut c);
+        crypt_index(bytes, key, &mut c);
         let ofs = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
         let mut out = bytes[..ofs].to_vec();
         out.extend_from_slice(&c);
@@ -1198,17 +1268,18 @@ mod tests {
         out
     }
 
-    /// 旧実装（インデックス CRC 追加前・`data_section` を別 Vec に作る方式）のバイト列を再現する
-    /// 参照実装。新しい書き込み側が「ヘッダの予約領域以外は 1 バイトも変えない」ことの検証用。
+    /// 旧実装（NPK1・インデックス CRC 追加前・`data_section` を別 Vec に作る方式）のバイト列を
+    /// 再現する参照実装。NPK1 の書き込みが「ヘッダの予約領域以外は 1 バイトも変えない」ことの検証用。
     fn legacy_build(entries: Vec<(String, Vec<u8>)>, key: &[u8; 32]) -> Vec<u8> {
+        let npk1 = PakFormat::Npk1;
         let mut data_section = Vec::new();
         let mut index_entries: Vec<(String, IndexEntry)> = Vec::new();
         for (entry_id, (path, plain)) in entries.into_iter().enumerate() {
             let entry_id = entry_id as u64;
-            let crc = crate::codec::png::crc32(&plain);
+            let crc = crate::crc32::crc32(&plain);
             let (codec, stored_bytes) = compress_for_entry(&path, &plain);
             let mut cipher = stored_bytes;
-            crate::crypto::apply_keystream(key, &entry_nonce(entry_id), 0, &mut cipher);
+            crate::crypto::apply_keystream(key, &npk1.entry_nonce(entry_id), 0, &mut cipher);
             let offset = HEADER_LEN as u64 + data_section.len() as u64;
             let stored_len = cipher.len() as u64;
             data_section.extend_from_slice(&cipher);
@@ -1230,13 +1301,18 @@ mod tests {
             write_index_entry(&mut index_plain, path, e);
         }
         let mut index_cipher = crate::codec::deflate::deflate_compress(&index_plain);
-        crate::crypto::apply_keystream(key, &entry_nonce(INDEX_ENTRY_ID), 0, &mut index_cipher);
+        crate::crypto::apply_keystream(
+            key,
+            &npk1.entry_nonce(INDEX_ENTRY_ID),
+            0,
+            &mut index_cipher,
+        );
         let index_ofs = HEADER_LEN as u64 + data_section.len() as u64;
         let mut out = Vec::new();
         let mut h = [0u8; HEADER_LEN];
-        h[0..4].copy_from_slice(MAGIC);
-        h[4..6].copy_from_slice(&VERSION.to_le_bytes());
-        h[8..16].copy_from_slice(&key_check_value(key));
+        h[0..4].copy_from_slice(b"NPK1");
+        h[4..6].copy_from_slice(&1u16.to_le_bytes());
+        h[8..16].copy_from_slice(&crate::crypto::block(key, &[0u8; 12], 0)[..8]);
         h[16..24].copy_from_slice(&index_ofs.to_le_bytes());
         h[24..32].copy_from_slice(&(index_cipher.len() as u64).to_le_bytes());
         h[32..40].copy_from_slice(&(index_plain.len() as u64).to_le_bytes());
@@ -1280,7 +1356,7 @@ mod tests {
         let key = test_key();
         let (bytes, _) = build(sample_entries(), &key);
         let crc = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
-        assert_eq!(crc, crate::codec::png::crc32(&index_plain_of(&bytes, &key)));
+        assert_eq!(crc, crate::crc32::crc32(&index_plain_of(&bytes, &key)));
         assert_eq!(&bytes[44..48], &[0u8; 4]);
         // 予約領域が 0 の旧形式は、索引が改変されていても検査せず開く（従来どおり）。
         let mut legacy = with_rewritten_index(&bytes, &key, |p| {
@@ -1293,10 +1369,11 @@ mod tests {
     }
 
     #[test]
-    fn written_pak_is_identical_to_legacy_layout_except_reserved_header() {
+    fn npk1_writer_is_identical_to_legacy_layout_except_reserved_header() {
         let key = test_key();
         let legacy = legacy_build(sample_entries(), &key);
-        let (new, _) = build(sample_entries(), &key);
+        let (new, _) =
+            build_with_special_codec(sample_entries(), &key, PakFormat::Npk1, |_, _| None);
         assert_eq!(new.len(), legacy.len());
         let mut new_masked = new.clone();
         new_masked[40..48].fill(0);
@@ -1313,6 +1390,75 @@ mod tests {
         for (path, plain) in sample_entries() {
             assert_eq!(pak.read(&path).unwrap(), plain, "{path}");
         }
+    }
+
+    #[test]
+    fn both_formats_roundtrip_and_are_detected_by_magic() {
+        let key = test_key();
+        let room = sample_entries()[2].1.clone();
+        for format in [PakFormat::Npk1, PakFormat::Npk2] {
+            let (bytes, _) = build_with_special_codec(sample_entries(), &key, format, |_, _| None);
+            assert_eq!(&bytes[0..4], format.magic());
+            assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), format.version());
+            let file = TempPakFile::write(&format!("{format:?}"), &bytes);
+            let paks = [
+                Pak::open(bytes.clone(), &key).unwrap(),
+                Pak::open_file(file.path(), &key).unwrap(),
+            ];
+            for pak in paks {
+                assert_eq!(pak.format(), format);
+                for (path, plain) in sample_entries() {
+                    assert_eq!(pak.read(&path).unwrap(), plain, "{format:?} {path}");
+                }
+                let mut r = pak.entry_reader("assets/bg/room.png").unwrap();
+                r.seek(SeekFrom::Start(4097)).unwrap();
+                let mut buf = vec![0u8; 333];
+                r.read_exact(&mut buf).unwrap();
+                assert_eq!(buf, room[4097..4430], "{format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_build_is_npk2_with_aes_ctr_key_check_and_entry_nonces() {
+        let key = test_key();
+        let (bytes, _) = build(sample_entries(), &key);
+        assert_eq!(&bytes[0..6], b"NPK2\x02\x00");
+        let mut check = [0u8; 8];
+        crate::crypto::aes::apply_keystream(&key, &[0u8; 12], 0, &mut check);
+        assert_eq!(bytes[8..16], check);
+
+        let pak = Pak::open(bytes.clone(), &key).unwrap();
+        assert_eq!(pak.codec_of("game.json"), Some(CODEC_STORED));
+        let plain = br#"{"title":"t"}"#;
+        let mut first = bytes[HEADER_LEN..HEADER_LEN + plain.len()].to_vec();
+        let nonce = *b"NPK2\x00\x00\x00\x00\x00\x00\x00\x00";
+        crate::crypto::aes::apply_keystream(&key, &nonce, 0, &mut first);
+        assert_eq!(first, plain);
+    }
+
+    #[test]
+    fn npk2_rejects_wrong_key_version_and_relabeled_magic() {
+        let key = test_key();
+        let (bytes, _) = build(sample_entries(), &key);
+        let mut other = key;
+        other[0] ^= 1;
+        let err = Pak::open(bytes.clone(), &other).err().unwrap();
+        assert!(format!("{err:#}").contains("鍵が違います"), "{err:#}");
+
+        let mut v1 = bytes.clone();
+        v1[4..6].copy_from_slice(&1u16.to_le_bytes());
+        assert!(Pak::open(v1, &key).is_err());
+
+        // NPK1 に付け替えると ChaCha20 として鍵検査され、別の暗号の pak は開けない。
+        let mut relabeled = bytes;
+        relabeled[0..6].copy_from_slice(b"NPK1\x01\x00");
+        let err = Pak::open(relabeled, &key).err().unwrap();
+        assert!(format!("{err:#}").contains("鍵が違います"), "{err:#}");
+
+        let mut unknown = build(sample_entries(), &key).0;
+        unknown[0..4].copy_from_slice(b"NPK3");
+        assert!(Pak::open(unknown, &key).is_err());
     }
 
     #[test]
@@ -1386,7 +1532,7 @@ mod tests {
             p[at..at + 8].copy_from_slice(&100u64.to_le_bytes());
         });
         // 索引の CRC は改変後の内容に合わせ直す（CRC 検査を通した上で、展開上限だけを試す）。
-        let crc = crate::codec::png::crc32(&index_plain_of(&forged, &key));
+        let crc = crate::crc32::crc32(&index_plain_of(&forged, &key));
         forged[40..44].copy_from_slice(&crc.to_le_bytes());
         let pak = Pak::open(forged, &key).unwrap();
         let r = crate::test_support::with_alloc_limit(1 << 20, || pak.read("zeros.bin"));
@@ -1404,7 +1550,7 @@ mod tests {
     // --- 破壊 fuzz（R1） ---
 
     /// DEFLATE / stored / wav-flac(codec=2) の 3 種を含む小さな pak。
-    fn fuzz_pak() -> (Vec<u8>, [u8; 32]) {
+    fn fuzz_pak(format: PakFormat) -> (Vec<u8>, [u8; 32]) {
         let mut blob = Vec::new();
         blob.extend_from_slice(b"NFC1");
         blob.extend_from_slice(&1u16.to_le_bytes());
@@ -1422,7 +1568,7 @@ mod tests {
         let mut entries = sample_entries();
         entries.push(("bgm/x.wav".to_string(), wav_plain));
         let key = test_key();
-        let (bytes, _) = build_with_special_codec(entries, &key, |path, _| {
+        let (bytes, _) = build_with_special_codec(entries, &key, format, |path, _| {
             path.ends_with(".wav")
                 .then(|| (CODEC_WAV_FLAC, blob.clone()))
         });
@@ -1449,21 +1595,23 @@ mod tests {
 
     #[test]
     fn fuzz_corrupted_pak_file_never_panics_or_overallocates() {
-        let (base, key) = fuzz_pak();
-        let pak = Pak::open(base.clone(), &key).unwrap();
-        for name in pak.entries.keys() {
-            assert!(pak.read(name).is_ok(), "基準の pak の {name} が読める");
-        }
-        crate::test_support::fuzz("pak", 0x9999, 1500, &base, |d| {
-            if let Ok(pak) = Pak::open(d.to_vec(), &key) {
-                read_everything(&pak);
+        for format in [PakFormat::Npk1, PakFormat::Npk2] {
+            let (base, key) = fuzz_pak(format);
+            let pak = Pak::open(base.clone(), &key).unwrap();
+            for name in pak.entries.keys() {
+                assert!(pak.read(name).is_ok(), "基準の pak の {name} が読める");
             }
-        });
+            crate::test_support::fuzz("pak", 0x9999, 1500, &base, |d| {
+                if let Ok(pak) = Pak::open(d.to_vec(), &key) {
+                    read_everything(&pak);
+                }
+            });
+        }
     }
 
     #[test]
     fn fuzz_corrupted_pak_index_never_panics_or_overallocates() {
-        let (base, key) = fuzz_pak();
+        let (base, key) = fuzz_pak(PakFormat::default());
         let plain = index_plain_of(&base, &key);
         // 平文インデックスを直接パースする経路。
         crate::test_support::fuzz("pak index (plain)", 0xAAAA, 3000, &plain, |d| {
@@ -1478,7 +1626,7 @@ mod tests {
             |rng| {
                 let mutated = crate::test_support::mutate(&plain, rng);
                 let mut out = with_rewritten_index(&base, &key, |p| *p = mutated);
-                let crc = crate::codec::png::crc32(&index_plain_of(&out, &key));
+                let crc = crate::crc32::crc32(&index_plain_of(&out, &key));
                 out[40..44].copy_from_slice(&crc.to_le_bytes());
                 out
             },
@@ -1552,10 +1700,11 @@ mod tests {
             ("empty.png".to_string(), Vec::new()),
         ];
         let key = test_key();
-        let (bytes, report) = build_with_special_codec(entries.clone(), &key, |path, _| {
-            path.ends_with(".wav")
-                .then(|| (CODEC_WAV_FLAC, wav_blob.clone()))
-        });
+        let (bytes, report) =
+            build_with_special_codec(entries.clone(), &key, PakFormat::default(), |path, _| {
+                path.ends_with(".wav")
+                    .then(|| (CODEC_WAV_FLAC, wav_blob.clone()))
+            });
         assert_eq!(report.codec_stored_count, 2);
         assert_eq!(report.codec_deflate_count, 1);
         assert_eq!(report.flac_converted_count, 1);
@@ -1723,7 +1872,7 @@ mod tests {
             let ofs_at = 4 + 2 + "game.json".len();
             p[ofs_at..ofs_at + 8].copy_from_slice(&999_999u64.to_le_bytes());
         });
-        let crc = crate::codec::png::crc32(&index_plain_of(&bad_ofs, &key));
+        let crc = crate::crc32::crc32(&index_plain_of(&bad_ofs, &key));
         bad_ofs[40..44].copy_from_slice(&crc.to_le_bytes());
         let tmp = TempPakFile::write("bad_ofs", &bad_ofs);
         let pak = Pak::open_file(tmp.path(), &key).unwrap();
@@ -1782,6 +1931,7 @@ mod tests {
                 ("d.wav".to_string(), wav_plain.clone()),
             ],
             &key,
+            PakFormat::default(),
             |path, _| {
                 path.ends_with(".wav")
                     .then(|| (CODEC_WAV_FLAC, wav_blob.clone()))
