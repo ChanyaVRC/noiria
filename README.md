@@ -109,7 +109,7 @@ cargo run -p noiria-tools --bin noiria-export -- --game games/demo --out target/
 - **音声**: WAV / OGG(Vorbis) を定数メモリでストリーミング再生。BGM / SE（16 バッファ）/ ボイス、フェード、クロスフェード。
 - **動画**: AVI(MJPEG)・IVF(VP9) のフレーム精度の seek、イベント、区間ループ。
 - **セーブ**: 30 枠 + オート/クイック、サムネイル、バックログ、完全スナップショット（`tempsave` / `goback` など）。
-- **配布**: AES-256-CTR 暗号化 pak（NPK2。旧形式 NPK1 も読める）、圧縮プリセット（`lossless` / `balanced` / `compact`）による画像・音声の変換、同梱フォントのサブセット化。
+- **配布**: AES-256-CTR 暗号化 pak（NPK2。旧形式 NPK1 も読める）、圧縮プリセット（`lossless` / `balanced` / `compact`）・ニアロスレス制御（`--near-lossless 0|1|2`）・最適ハフマン+DRI JPEG・重複排除・同梱フォントのサブセット化（`used` / `safe` / `jis-l1`）。
 
 ## ドキュメント
 
