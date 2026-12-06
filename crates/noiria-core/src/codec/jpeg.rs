@@ -1,7 +1,7 @@
 //! JPEG デコーダ（自作）。ベースライン DCT (SOF0)・ハフマン符号のみ対応。
 //! プログレッシブ (SOF2) や算術符号は非対応。出力は straight RGBA8。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -966,12 +966,17 @@ fn decode_segments_parallel(
         .map(|s| s..(s + per_job).min(segments.len()))
         .collect();
     let first_error: Mutex<Option<(usize, anyhow::Error)>> = Mutex::new(None);
-    let failed = AtomicBool::new(false);
+    // 記録済みの最小失敗区間番号。これより小さい区間は他スレッドの先行失敗で打ち切らない
+    // （逐次デコードが最初に報告するエラーと常に一致させるため）。
+    let failed_seg = AtomicUsize::new(usize::MAX);
     run_parallel(threads, jobs, |job| {
-        if failed.load(Ordering::Relaxed) {
+        if job.start >= failed_seg.load(Ordering::Relaxed) {
             return;
         }
         for s in job {
+            if s >= failed_seg.load(Ordering::Relaxed) {
+                return;
+            }
             let (start, end) = segments[s];
             let mut comps = comps.to_vec();
             let mut br = BitReader::new(&data[start..end], 0);
@@ -981,7 +986,7 @@ fn decode_segments_parallel(
                 if slot.as_ref().is_none_or(|(i, _)| s < *i) {
                     *slot = Some((s, e));
                 }
-                failed.store(true, Ordering::Relaxed);
+                failed_seg.fetch_min(s, Ordering::Relaxed);
                 return;
             }
         }
@@ -1725,6 +1730,67 @@ mod tests {
             outcome(&jpg, PAR4).unwrap(),
             outcome(&jpg, Parallel::OFF).unwrap()
         );
+    }
+
+    #[test]
+    fn multiple_corrupted_segments_always_report_the_earliest_error() {
+        // 64 区間（各 12 MCU）を作り、先頭ジョブ末尾 (s=3) と後続ジョブ先頭群 (s=4..64) に
+        // 別種のエラーを仕込む。後続スレッドが先に失敗しても s=3 のエラーを落とさないこと。
+        let jpg = synth(256, 192, (1, 1), 12, false);
+        let sos = marker_pos(&jpg, 0xDA);
+        let scan_start = sos + 2 + u16::from_be_bytes([jpg[sos + 2], jpg[sos + 3]]) as usize;
+        let segs = scan_restart_segments(&jpg, scan_start, 64).unwrap();
+        assert_eq!(segs.len(), 64);
+
+        // synth_jpeg のハフマン表に対する 2 種類の即発エラー（0xFF を含まないバイト列）:
+        // - invalid_dc: 4bit 未定義 DC 符号 (1111)
+        // - ac_overflow: DC=0 (0000) + ZRL×3 (k=49) + run=15/size=1 (k=64 で範囲外)
+        let invalid_dc: &[u8] = &[0xF0, 0x00];
+        let ac_overflow: &[u8] = &[0x00, 0x10, 0x10, 0x19, 0x80];
+
+        let patch = |base: &[u8], targets: &[(usize, &[u8])]| {
+            let mut buf = base.to_vec();
+            for &(seg_idx, payload) in targets {
+                let (start, end) = segs[seg_idx];
+                assert!(end - start >= payload.len());
+                buf[start..start + payload.len()].copy_from_slice(payload);
+            }
+            buf
+        };
+
+        let only_ac = patch(&jpg, &[(3, ac_overflow)]);
+        let only_dc = patch(&jpg, &[(4, invalid_dc)]);
+        let err_ac = outcome(&only_ac, Parallel::OFF).unwrap_err();
+        let err_dc = outcome(&only_dc, Parallel::OFF).unwrap_err();
+        assert_ne!(err_ac, err_dc, "2 つの破損種別は別エラーになる前提");
+
+        let par8 = Parallel {
+            min_pixels: 0,
+            threads: 8,
+        };
+        for (low_payload, high_payload, expected) in [
+            (ac_overflow, invalid_dc, &err_ac),
+            (invalid_dc, ac_overflow, &err_dc),
+        ] {
+            let mut targets = vec![(3usize, low_payload)];
+            for s in 4..segs.len() {
+                targets.push((s, high_payload));
+            }
+            let both = patch(&jpg, &targets);
+            assert_eq!(outcome(&both, Parallel::OFF).as_ref(), Err(expected));
+            for round in 0..40 {
+                assert_eq!(
+                    outcome(&both, PAR4).as_ref(),
+                    Err(expected),
+                    "PAR4 round={round}"
+                );
+                assert_eq!(
+                    outcome(&both, par8).as_ref(),
+                    Err(expected),
+                    "PAR8 round={round}"
+                );
+            }
+        }
     }
 
     mod synth_jpeg {
