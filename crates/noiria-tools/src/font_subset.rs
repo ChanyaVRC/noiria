@@ -67,8 +67,19 @@ const RUNTIME_SOURCES: &[&str] = &[
     include_str!("../../../runtime/kag/vars.ts"),
 ];
 
+fn read_hex_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, n: usize) -> Option<u32> {
+    let mut val = 0u32;
+    for _ in 0..n {
+        let d = chars.peek().and_then(|c| c.to_digit(16))?;
+        chars.next();
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
 /// TypeScript ソースからコメントを除いた文字列リテラル（`'...'` / `"..."` / `` `...` ``）の
 /// 文字だけを拾う（`Mode::Used` でコード内コメントの漢字が紛れ込むのを防ぐ）。
+/// `\uXXXX`（サロゲートペア含む）・`\u{...}`・`\xXX` のエスケープも復号する。
 fn collect_ts_string_chars(src: &str, out: &mut BTreeSet<char>) {
     let mut chars = src.chars().peekable();
     while let Some(c) = chars.next() {
@@ -92,13 +103,74 @@ fn collect_ts_string_chars(src: &str, out: &mut BTreeSet<char>) {
             }
             '\'' | '"' | '`' => {
                 let quote = c;
+                let mut pending_high_surrogate: Option<u32> = None;
                 while let Some(n) = chars.next() {
                     if n == '\\' {
-                        if let Some(esc) = chars.next() {
-                            out.insert(esc);
+                        let Some(esc) = chars.next() else {
+                            break;
+                        };
+                        match esc {
+                            'u' if chars.peek() == Some(&'{') => {
+                                pending_high_surrogate = None;
+                                chars.next();
+                                let mut cp = 0u32;
+                                let mut digits = 0usize;
+                                while let Some(&ch) = chars.peek() {
+                                    if ch == '}' {
+                                        chars.next();
+                                        break;
+                                    }
+                                    if let Some(d) = ch.to_digit(16) {
+                                        chars.next();
+                                        cp = cp.saturating_mul(16).saturating_add(d);
+                                        digits += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if digits > 0
+                                    && let Some(decoded) = char::from_u32(cp)
+                                {
+                                    out.insert(decoded);
+                                }
+                            }
+                            'u' => {
+                                if let Some(u) = read_hex_digits(&mut chars, 4) {
+                                    if (0xD800..=0xDBFF).contains(&u) {
+                                        pending_high_surrogate = Some(u);
+                                    } else if (0xDC00..=0xDFFF).contains(&u) {
+                                        if let Some(hi) = pending_high_surrogate.take() {
+                                            let cp = 0x10000 + ((hi - 0xD800) << 10) + (u - 0xDC00);
+                                            if let Some(decoded) = char::from_u32(cp) {
+                                                out.insert(decoded);
+                                            }
+                                        }
+                                    } else {
+                                        pending_high_surrogate = None;
+                                        if let Some(decoded) = char::from_u32(u) {
+                                            out.insert(decoded);
+                                        }
+                                    }
+                                } else {
+                                    pending_high_surrogate = None;
+                                }
+                            }
+                            'x' => {
+                                pending_high_surrogate = None;
+                                if let Some(b) = read_hex_digits(&mut chars, 2)
+                                    && let Some(decoded) = char::from_u32(b)
+                                {
+                                    out.insert(decoded);
+                                }
+                            }
+                            other => {
+                                pending_high_surrogate = None;
+                                out.insert(other);
+                            }
                         }
                         continue;
                     }
+                    pending_high_surrogate = None;
                     if n == quote {
                         break;
                     }
@@ -393,10 +465,11 @@ pub fn subset(font: &[u8], chars: &BTreeSet<char>) -> Result<Vec<u8>> {
     put16(&mut new_hhea, 34, n_hm as u16);
     let mut new_maxp = maxp.to_vec();
     put16(&mut new_maxp, 4, old_ids.len() as u16);
-    // ヒンティング命令を全て落としたので、v1.0 maxp のヒンティング用記憶域欄を初期化する。
+    // ヒンティング命令を全て落としたので、v1.0 maxp のヒンティング VM 用記憶域欄 (bytes 16..28) のみ
+    // 初期化する。bytes 28..32 (maxComponentElements / maxComponentDepth) は複合グリフ用に保持する。
     if new_maxp.len() >= 32 && be32(&new_maxp, 0)? == 0x0001_0000 {
         put16(&mut new_maxp, 14, 1); // maxZones = 1（twilight ゾーンなし）
-        new_maxp[16..32].fill(0);
+        new_maxp[16..28].fill(0);
     }
     let mut post = find_table(font, b"post")?
         .and_then(|p| p.get(..32))
@@ -441,6 +514,10 @@ fn minimize_name_table(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 6 {
         return None;
     }
+    let format = u16::from_be_bytes([data[0], data[1]]);
+    if format != 0 && format != 1 {
+        return None;
+    }
     let count = u16::from_be_bytes([data[2], data[3]]) as usize;
     let storage_offset = u16::from_be_bytes([data[4], data[5]]) as usize;
     if 6 + count * 12 > data.len() || storage_offset > data.len() {
@@ -456,7 +533,8 @@ fn minimize_name_table(data: &[u8]) -> Option<Vec<u8>> {
         let name_id = u16::from_be_bytes([data[off + 6], data[off + 7]]);
         let length = u16::from_be_bytes([data[off + 8], data[off + 9]]) as usize;
         let str_off = u16::from_be_bytes([data[off + 10], data[off + 11]]) as usize;
-        if !matches!(name_id, 0..=2) {
+        // format 0 へ正規化するため、format 1 の BCP-47 langTag 参照 (languageID >= 0x8000) は除外する。
+        if !matches!(name_id, 0..=2) || language_id >= 0x8000 {
             continue;
         }
         let start = storage_offset.checked_add(str_off)?;
@@ -1042,6 +1120,131 @@ pub(crate) mod tests {
             .flat_map(u16::to_be_bytes)
             .collect::<Vec<_>>();
         assert!(trimmed.windows(kept_utf16.len()).any(|w| w == kept_utf16));
+    }
+
+    #[test]
+    fn maxp_v1_zeroes_only_hinting_fields_and_preserves_composite_limits() {
+        let base = sample_font();
+        // sample_font の maxp (v0.5, 6B) を v1.0 (32B) に差し替えて再組み立てする。
+        let mut tables = Vec::new();
+        let num_tables = be16(&base, 4).unwrap() as usize;
+        for i in 0..num_tables {
+            let rec = 12 + 16 * i;
+            let tag: [u8; 4] = base[rec..rec + 4].try_into().unwrap();
+            let off = be32(&base, rec + 8).unwrap() as usize;
+            let len = be32(&base, rec + 12).unwrap() as usize;
+            let mut data = base[off..off + len].to_vec();
+            if &tag == b"maxp" {
+                let mut v1 = vec![0u8; 32];
+                v1[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+                v1[4..6].copy_from_slice(&data[4..6]); // numGlyphs
+                put16(&mut v1, 6, 12); // maxPoints
+                put16(&mut v1, 8, 2); // maxContours
+                put16(&mut v1, 10, 24); // maxCompositePoints
+                put16(&mut v1, 12, 4); // maxCompositeContours
+                put16(&mut v1, 14, 2); // maxZones (twilight あり)
+                put16(&mut v1, 16, 16); // maxTwilightPoints
+                put16(&mut v1, 18, 32); // maxStorage
+                put16(&mut v1, 20, 8); // maxFunctionDefs
+                put16(&mut v1, 22, 4); // maxInstructionDefs
+                put16(&mut v1, 24, 64); // maxStackElements
+                put16(&mut v1, 26, 128); // maxSizeOfInstructions
+                put16(&mut v1, 28, 3); // maxComponentElements
+                put16(&mut v1, 30, 2); // maxComponentDepth
+                data = v1;
+            }
+            tables.push((tag, data));
+        }
+        let font_v1 = assemble(tables);
+        let chars: BTreeSet<char> = ['A', 'C'].into_iter().collect();
+        let out = subset(&font_v1, &chars).unwrap();
+        let maxp = find_table(&out, b"maxp").unwrap().unwrap();
+        assert_eq!(maxp.len(), 32);
+        assert_eq!(be32(maxp, 0).unwrap(), 0x0001_0000);
+        assert_eq!(be16(maxp, 14).unwrap(), 1, "maxZones は 1");
+        assert_eq!(&maxp[16..28], &[0u8; 12], "ヒンティング VM 欄 16..28 は 0");
+        assert_eq!(be16(maxp, 28).unwrap(), 3, "maxComponentElements を保持");
+        assert_eq!(be16(maxp, 30).unwrap(), 2, "maxComponentDepth を保持");
+    }
+
+    #[test]
+    fn name_table_minimization_handles_format1_langtags_and_rejects_unknown_format() {
+        let build_name = |format: u16, recs: &[(u16, u16, u16, u16, &[u8])], extra: &[u8]| {
+            let storage_off = 6 + recs.len() * 12 + extra.len();
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&format.to_be_bytes());
+            raw.extend_from_slice(&(recs.len() as u16).to_be_bytes());
+            raw.extend_from_slice(&(storage_off as u16).to_be_bytes());
+            let mut storage = Vec::new();
+            for &(p, e, l, n, s) in recs {
+                let off = storage.len() as u16;
+                storage.extend_from_slice(s);
+                for v in [p, e, l, n, s.len() as u16, off] {
+                    raw.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            raw.extend_from_slice(extra);
+            raw.extend_from_slice(&storage);
+            raw
+        };
+        let fam: Vec<u8> = "Demo".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let bcp: Vec<u8> = "DemoBCP"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let desc: Vec<u8> = "Long description "
+            .repeat(10)
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        // format 1: langTagCount = 1 + 1 langTagRecord (4B) = 6B extra
+        let lang_tag_extra = [0u8, 1, 0, 4, 0, 0];
+
+        // 1) format 1 に languageID < 0x8000 と >= 0x8000 が混在: >= 0x8000 を除外して format 0 へ
+        let fmt1_mixed = build_name(
+            1,
+            &[
+                (3, 1, 0x409, 1, &fam),
+                (3, 1, 0x8000, 1, &bcp),
+                (3, 1, 0x409, 10, &desc),
+            ],
+            &lang_tag_extra,
+        );
+        let trimmed = minimize_name_table(&fmt1_mixed).unwrap();
+        assert_eq!(be16(&trimmed, 0).unwrap(), 0, "出力は format 0");
+        assert_eq!(be16(&trimmed, 2).unwrap(), 1, "BCP-47 と nameID=10 を除外");
+        assert_eq!(
+            be16(&trimmed, 10).unwrap(),
+            0x409,
+            "languageID < 0x8000 のみ"
+        );
+
+        // 2) format 1 で nameID=1 がすべて languageID >= 0x8000 なら None（元テーブルへフォールバック）
+        let fmt1_only_bcp = build_name(1, &[(3, 1, 0x8000, 1, &bcp)], &lang_tag_extra);
+        assert!(minimize_name_table(&fmt1_only_bcp).is_none());
+
+        // 3) 未知の format (2) は None（元テーブルへフォールバック）
+        let fmt2 = build_name(2, &[(3, 1, 0x409, 1, &fam)], &[]);
+        assert!(minimize_name_table(&fmt2).is_none());
+    }
+
+    #[test]
+    fn collect_ts_string_chars_decodes_unicode_and_hex_escapes() {
+        let src = r#"
+            // コメント中の "\u9F9C" や 漢字 は無視
+            /* ブロックコメント "\u9F9D" */
+            const a = "\u2500\x41";
+            const b = '\u{1F600}\uD83D\uDE01';
+        "#;
+        let mut set = BTreeSet::new();
+        collect_ts_string_chars(src, &mut set);
+        assert!(set.contains(&'\u{2500}'));
+        assert!(set.contains(&'A'));
+        assert!(set.contains(&'\u{1F600}'));
+        assert!(set.contains(&'\u{1F601}'));
+        assert!(!set.contains(&'\u{9F9C}'));
+        assert!(!set.contains(&'\u{9F9D}'));
+        assert!(!set.contains(&'漢'));
     }
 
     /// 実フォント（ShipporiMincho / YujiSyuku など）での検証。

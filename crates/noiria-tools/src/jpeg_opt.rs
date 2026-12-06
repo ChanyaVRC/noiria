@@ -13,6 +13,12 @@ use std::collections::BinaryHeap;
 /// 既定の DRI ストリップ分割目標数（1080p なら 8 ストリップ = RST 7 個、オーバーヘッド数十バイト）。
 pub const DEFAULT_RESTART_STRIPS: u16 = 8;
 
+/// `noiria_core::codec::jpeg::MAX_PIXELS` と揃えた受け入れ画素数上限（8192×8192）。
+const MAX_PIXELS: u64 = 1 << 26;
+
+/// `decode_blocks` で確保する 8×8 ブロック数の上限（8192×8192 4:4:4 相当 + 端数余裕）。
+const MAX_BLOCKS: usize = 4 * 1024 * 1024;
+
 /// ベースライン JPEG (SOF0) を 2-pass 最適ハフマン符号 + DRI/RST で無劣化再符号化する。
 /// `target_strips <= 1` なら DRI なし。非対応形式や不正入力なら `None`。
 pub fn optimize(jpeg: &[u8], target_strips: u16) -> Option<Vec<u8>> {
@@ -652,7 +658,13 @@ fn parse_baseline_jpeg(data: &[u8]) -> Option<ParsedJpeg<'_>> {
                 height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
                 width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
                 let n = seg[5] as usize;
-                if (n != 1 && n != 3) || seg.len() < 6 + n * 3 || width == 0 || height == 0 {
+                let pixels = u64::from(width as u32).saturating_mul(u64::from(height as u32));
+                if (n != 1 && n != 3)
+                    || seg.len() < 6 + n * 3
+                    || width == 0
+                    || height == 0
+                    || pixels > MAX_PIXELS
+                {
                     return None;
                 }
                 comps.clear();
@@ -737,6 +749,9 @@ fn decode_blocks(parsed: &ParsedJpeg<'_>) -> Option<Vec<[i16; 64]>> {
     let blocks_per_mcu: usize = parsed.comps.iter().map(|c| c.h * c.v).sum();
     let total_mcus = parsed.mcus_x.checked_mul(parsed.mcus_y)?;
     let total_blocks = total_mcus.checked_mul(blocks_per_mcu)?;
+    if total_blocks > MAX_BLOCKS {
+        return None;
+    }
     let mut blocks = vec![[0i16; 64]; total_blocks];
 
     let mut br = BitReader::new(parsed.data, parsed.scan_start);
@@ -951,5 +966,24 @@ mod tests {
         let tbl = build_optimal_huffman(&fib);
         assert_eq!(tbl.values.len(), 40);
         assert!(tbl.len.iter().all(|&l| l <= 16));
+    }
+
+    #[test]
+    fn rejects_oversized_or_zero_sof0_dimensions_without_allocating() {
+        let base = encode_baseline_rgb(8, 8, &[128u8; 8 * 8 * 3], 92);
+        // SOF0 (FF C0) の高さ・幅フィールドを書き換えて細工入力を作る。
+        let sof0_pos = base
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("SOF0 marker");
+        for (h, w) in [(65535u16, 65535u16), (16384, 16384), (0, 64), (64, 0)] {
+            let mut crafted = base.clone();
+            crafted[sof0_pos + 5..sof0_pos + 7].copy_from_slice(&h.to_be_bytes());
+            crafted[sof0_pos + 7..sof0_pos + 9].copy_from_slice(&w.to_be_bytes());
+            assert!(
+                optimize(&crafted, DEFAULT_RESTART_STRIPS).is_none(),
+                "不正な SOF0 寸法 {w}x{h} は None を返すべき"
+            );
+        }
     }
 }
