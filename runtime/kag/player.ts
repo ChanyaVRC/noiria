@@ -494,6 +494,23 @@ export function scanIgnoreBlock(commands: Command[], startIndex: number): number
   return commands.length;
 }
 
+/** 画像先読みで 1 回に先を見るコマンド数と、1 回の依頼に載せる最大枚数。 */
+const PREFETCH_WINDOW = 64;
+const PREFETCH_MAX = 6;
+
+/** 先読み用の属性値の静的解決。& 式は null（不明）、%param はマクロ呼び出し引数（既定値つき）で置換する。
+ * `args` が null（マクロ外）の % 参照は解決できないので null。 */
+function hintValue(v: string | undefined, args: Attrs | null): string | null {
+  if (v === undefined || v.startsWith("&")) return null;
+  if (!v.startsWith("%")) return v;
+  if (args === null) return null;
+  const body = v.slice(1);
+  const bar = body.indexOf("|");
+  const name = bar >= 0 ? body.slice(0, bar) : body;
+  const dflt = bar >= 0 ? body.slice(bar + 1) : "";
+  return args[name] ?? dflt;
+}
+
 export class KagPlayer {
   api = api;
   vars = vars;
@@ -590,6 +607,9 @@ export class KagPlayer {
   }
 
   private scenarios = new Map<string, Scenario>();
+  /** 画像の先読みを依頼済みの範囲（シナリオ名と、走査した終端コマンド番号）と、依頼済みパス。 */
+  private prefetchHorizon = { file: "", upTo: 0 };
+  private prefetchHinted = new Set<string>();
   pc = { file: "", index: 0 };
   /** section: 呼び出し時に読み進め中だったラベル区間（戻ったとき再開する）。restore: 右クリック等の
    * フック呼び出し時点のメッセージ内容（サブルーチンが消していても戻ったとき復元する）。 */
@@ -1348,6 +1368,53 @@ export class KagPlayer {
     return sc;
   }
 
+  /** 実行位置から先の画像タグ（[image]/[pimage] とそれを呼ぶマクロ）を走査し、まだ依頼していない画像を
+   * バックグラウンドで先にデコードさせる。実表示時の読込は先読み済みのキャッシュに当たり、待ちが消える。
+   * 値が式 (&) だったり引数なしの %param だったりして静的に決まらないタグは見送る（外れても読込が遅れるだけ）。
+   * 走査はコマンド PREFETCH_WINDOW 個ごとに 1 回で、窓の半分を消費するまで再走査しない。 */
+  private hintUpcomingImages(sc: Scenario): void {
+    const at = this.pc.index;
+    const h = this.prefetchHorizon;
+    if (h.file === this.pc.file && at + PREFETCH_WINDOW / 2 < h.upTo) return;
+    if (h.file !== this.pc.file) this.prefetchHinted.clear();
+    const end = Math.min(sc.commands.length, at + PREFETCH_WINDOW);
+    this.prefetchHorizon = { file: this.pc.file, upTo: end };
+    const paths: string[] = [];
+    const add = (attrs: Attrs, args: Attrs | null): void => {
+      const storage = hintValue(attrs.storage, args);
+      const layer = hintValue(attrs.layer ?? "base", args);
+      if (!storage || layer === null || !this.layers.has(layer)) return;
+      const path = this.resolveStorage(layer === "base" ? "bg" : "fg", storage);
+      if (this.prefetchHinted.has(path)) return;
+      this.prefetchHinted.add(path);
+      paths.push(path);
+    };
+    for (let i = at; i < end && paths.length < PREFETCH_MAX; i++) {
+      const c = sc.commands[i];
+      if (c.type !== "tag") continue;
+      if (c.name === "image" || c.name === "pimage") {
+        add(c.attrs, null);
+        continue;
+      }
+      const body = this.macros.get(c.name);
+      if (!body) continue;
+      const args = this.resolveHintArgs(c.attrs);
+      for (const m of body) {
+        if (m.type === "tag" && (m.name === "image" || m.name === "pimage")) add(m.attrs, args);
+      }
+    }
+    if (paths.length > 0) api.sys.prefetchImages(paths);
+  }
+
+  /** マクロ呼び出しの属性から、リテラルだけを取り出す（& 式は評価できないので落とす）。 */
+  private resolveHintArgs(attrs: Attrs): Attrs {
+    const out: Attrs = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      if (!v.startsWith("&") && !v.startsWith("%")) out[k] = v;
+    }
+    return out;
+  }
+
   resolveStorage(kind: "bg" | "fg" | "bgm" | "se" | "voice" | "rule" | "video", storage: string): string {
     if (storage.includes("/")) return storage;
     return `assets/${kind}/${storage}`;
@@ -1422,6 +1489,7 @@ export class KagPlayer {
         continue;
       }
 
+      this.hintUpcomingImages(sc);
       const cmd = sc.commands[this.pc.index++];
       try {
         await this.execCommand(cmd);

@@ -423,6 +423,11 @@ export const sys = {
   prefetchSaveThumbs(w: number, h: number): void {
     ops.op_prefetch_save_thumbs(w, h);
   },
+  /// シナリオが近く表示する画像（`layer.loadImage` に渡すのと同じゲームルート相対パス）を別スレッドで先に
+  /// デコードしておく。表示時の読込が待たずに済むだけで、結果は変わらない（読めないパスは黙って無視する）。
+  prefetchImages(paths: string[]): void {
+    ops.op_prefetch_images(paths.join("\n"));
+  },
   /// ゲーム資産の画像を w x h の縮小サムネイル（`layer.loadImageScaled` と同じ結果）にして別スレッドに
   /// 先読みする（ギャラリーを初めて開くときの復号待ちを避ける。表示には影響しない）。
   prefetchImagesScaled(paths: string[], w: number, h: number): void {

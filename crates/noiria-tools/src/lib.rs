@@ -9,6 +9,7 @@ pub mod demo;
 pub mod export;
 pub mod flac_enc;
 pub mod font_subset;
+pub mod jpeg_opt;
 pub mod pack;
 pub mod paint;
 pub mod synth;

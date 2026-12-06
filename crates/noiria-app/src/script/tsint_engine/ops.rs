@@ -405,6 +405,16 @@ const ES_OPS: &[(&str, usize, EsFn)] = &[
         es.prefetch_save_thumbs(a.u32(0), a.u32(1));
         ok_undef()
     }),
+    ("op_prefetch_images", 1, |es, _, a| {
+        let list = a
+            .str(0)
+            .split('\n')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        es.prefetch_images(list);
+        ok_undef()
+    }),
     ("op_prefetch_images_scaled", 3, |es, _, a| {
         let list = a
             .str(0)

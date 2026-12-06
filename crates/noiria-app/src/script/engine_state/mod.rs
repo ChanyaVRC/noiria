@@ -1246,6 +1246,14 @@ impl EngineState {
         self.prefetcher.thumbs(w, h);
     }
 
+    /// シナリオの先読みヒント: 近く表示される画像を別スレッドで先にデコードして画像キャッシュへ入れておく。
+    /// 実表示の `load_image_cached` が待たずに当たるだけで、表示結果は変わらない（失敗したパスは本番の読込が
+    /// 従来どおりエラーにする）。
+    pub(crate) fn prefetch_images(&self, paths: Vec<String>) {
+        log_op!(self, "prefetch_images {}", paths.join(","));
+        self.prefetcher.images(paths);
+    }
+
     /// ギャラリーのサムネイル（ゲーム資産の画像を w x h へ縮小したもの）を別スレッドで先に作っておく。
     pub(crate) fn prefetch_images_scaled(&self, paths: Vec<String>, w: u32, h: u32) {
         log_op!(self, "prefetch_images_scaled {} {w}x{h}", paths.len());

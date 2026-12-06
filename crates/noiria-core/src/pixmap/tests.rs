@@ -483,6 +483,25 @@ fn from_rgba_straight_simd_matches_scalar() {
     }
 }
 
+/// 全 alpha 0..=255 × 全チャンネル値 0..=255 で、SIMD 経路（AVX2 / SSE2）がスカラー式と一致する。
+#[test]
+fn from_rgba_straight_matches_the_scalar_formula_for_every_alpha_and_value() {
+    let mut rgba = Vec::with_capacity(256 * 256 * 4);
+    for a in 0..=255u8 {
+        for c in 0..=255u8 {
+            rgba.extend_from_slice(&[c, 255 - c, c.rotate_left(3), a]);
+        }
+    }
+    let mut want = vec![0u8; rgba.len()];
+    premultiply_rgba_scalar(&rgba, &mut want);
+    for (px, w) in rgba.as_chunks::<4>().0.iter().zip(want.as_chunks::<4>().0) {
+        let a = px[3] as u32;
+        assert_eq!(w[0] as u32, (px[0] as u32 * a + 127) / 255);
+    }
+    assert_eq!(Pixmap::from_rgba_straight(256, 256, &rgba).data, want);
+    assert_eq!(Pixmap::from_rgba_straight_owned(256, 256, rgba).data, want);
+}
+
 fn blit_over_clipped_scalar_ref(
     dst: &mut Pixmap,
     src: &Pixmap,
