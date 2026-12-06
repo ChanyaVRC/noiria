@@ -403,8 +403,7 @@ pub(crate) fn run_windowed(p: WindowedParams) -> Result<()> {
                                 &mut c,
                                 &ids,
                                 &setup,
-                                kc,
-                                state,
+                                (kc, state),
                             ),
                         }
                     }
@@ -591,7 +590,6 @@ pub(crate) fn run_windowed(p: WindowedParams) -> Result<()> {
 }
 
 /// 初回押下（オートリピートは `RepeatFilter` が除去済み）。F11 / Alt+Enter はホストが消費する。
-#[allow(clippy::too_many_arguments)]
 fn handle_key_down(
     v: &mut View,
     km: &keymap::Keymap,
@@ -599,8 +597,7 @@ fn handle_key_down(
     c: &mut proto::XConn,
     ids: &Ids,
     setup: &conn::Setup,
-    keycode: u8,
-    state: u16,
+    (keycode, state): (u8, u16),
 ) {
     let col = if state & 0x1 != 0 { 1 } else { 0 };
     let keysym = km.keysym(keycode, col);

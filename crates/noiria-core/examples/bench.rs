@@ -280,11 +280,9 @@ fn main() {
         bench_n(&format!("scale 720p->{dw}x{dh} dirty 48x48"), 2, 60, || {
             black_box(scale_bilinear_dirty(
                 &src32,
-                1280,
-                720,
+                (1280, 720),
                 &mut dst,
-                dw,
-                dh,
+                (dw, dh),
                 (600, 560, 48, 48),
             ));
         });

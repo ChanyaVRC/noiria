@@ -265,16 +265,13 @@ thread_local! {
     static ROW_CACHE: RefCell<(Vec<u32>, Vec<u32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
-/// 出力の `rows` 行（`ys[y_start..]`）を、`xs` の列ぶんだけ計算する。出力行 `r` は
+/// 出力の各行（`ys`）を、`xs` の列ぶんだけ計算する。出力行 `r` は
 /// `dst[r * stride + x_off..][..xs.len()]`。
-#[allow(clippy::too_many_arguments)]
 fn scale_rows(
     src: &[u32],
     sw: usize,
     xs: &[AxisTap],
     ys: &[AxisTap],
-    y_start: usize,
-    rows: usize,
     dst: &mut [u32],
     (stride, x_off): (usize, usize),
 ) {
@@ -289,9 +286,8 @@ fn scale_rows(
         let mut cached_y0 = usize::MAX;
         let mut cached_y1 = usize::MAX;
 
-        for r in 0..rows {
+        for (r, &(y0, y1, wy)) in ys.iter().enumerate() {
             let row = &mut dst[r * stride + x_off..][..dw];
-            let (y0, y1, wy) = ys[y_start + r];
             let y0 = y0 as usize;
             let y1 = y1 as usize;
 
@@ -422,7 +418,7 @@ fn worker_loop(id: usize, mut last_epoch: u64, shared: Arc<Shared>) {
                     std::slice::from_raw_parts_mut(job.dst_rest.add(rest_off), rows * job.dw),
                 )
             };
-            scale_rows(src, job.sw, xs, ys, y_start, rows, dst, (job.dw, 0));
+            scale_rows(src, job.sw, xs, &ys[y_start..y_end], dst, (job.dw, 0));
             DropGuard::dismiss(finish);
             shared.finish_one();
         }
@@ -499,7 +495,7 @@ impl PoolCaller {
         let num_bands = dh.div_ceil(band);
         let active_workers = num_bands - 1;
         if active_workers == 0 {
-            scale_rows(src, sw, xs, ys, 0, dh, &mut dst[..dw * dh], (dw, 0));
+            scale_rows(src, sw, xs, ys, &mut dst[..dw * dh], (dw, 0));
             return;
         }
         // Split band 0 from the remaining bands so caller and workers have disjoint provenance.
@@ -524,7 +520,7 @@ impl PoolCaller {
         }
         self.shared.work_ready.notify_all();
         let _wait = self.shared.wait_for_workers();
-        scale_rows(src, sw, xs, ys, 0, band, first_band, (dw, 0));
+        scale_rows(src, sw, xs, &ys[..band], first_band, (dw, 0));
     }
 }
 
@@ -565,14 +561,11 @@ fn dependent_range(taps: &[AxisTap], lo: usize, hi: usize) -> std::ops::Range<us
 /// `src` のうち `dirty`（x, y, w, h）の内側だけが変わったなら、それに依存する出力画素だけを計算し直す
 /// （各出力画素は自分の標本位置の 4 画素だけから決まるので、結果は全面の `scale_bilinear` と画素単位で一致する）。
 /// 戻り値は書き換えた出力側の矩形 (x, y, w, h)。何も書き換えなければ None。
-#[allow(clippy::too_many_arguments)]
 pub fn scale_bilinear_dirty(
     src: &[u32],
-    sw: usize,
-    sh: usize,
+    (sw, sh): (usize, usize),
     dst: &mut [u32],
-    dw: usize,
-    dh: usize,
+    (dw, dh): (usize, usize),
     dirty: (usize, usize, usize, usize),
 ) -> Option<(usize, usize, usize, usize)> {
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh || dst.len() < dw * dh {
@@ -604,9 +597,7 @@ pub fn scale_bilinear_dirty(
         src,
         sw,
         &xs[cols.clone()],
-        ys,
-        rows.start,
-        rows.len(),
+        &ys[rows.clone()],
         &mut dst[rows.start * dw..],
         (dw, cols.start),
     );
@@ -718,7 +709,7 @@ mod tests {
                 }
                 let before = dst.clone();
                 let (rx, ry, rw, rh) =
-                    scale_bilinear_dirty(&src, sw, sh, &mut dst, dw, dh, (x, y, w, h)).unwrap();
+                    scale_bilinear_dirty(&src, (sw, sh), &mut dst, (dw, dh), (x, y, w, h)).unwrap();
                 let mut want = vec![0u32; dw * dh];
                 scale_bilinear(&src, sw, sh, &mut want, dw, dh, 1);
                 assert_eq!(dst, want, "{sw}x{sh}->{dw}x{dh} dirty ({x},{y},{w},{h})");

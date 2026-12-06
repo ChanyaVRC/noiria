@@ -174,7 +174,7 @@ impl WindowShared {
         let t0 = Instant::now();
         let mut cache = self.scaled.borrow_mut();
         let (scaled, r) =
-            cache.get_damaged(&frame, self.frame_gen.get(), fw, fh, vp.w, vp.h, dirty);
+            cache.get_damaged(&frame, self.frame_gen.get(), (fw, fh), (vp.w, vp.h), dirty);
         let spent = t0.elapsed();
         (f(scaled, vp.w, vp.h, r), spent)
     }

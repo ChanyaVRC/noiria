@@ -147,16 +147,13 @@ impl ScaleCache {
     /// `get` の部分更新版: 世代 `generation` の `src` が直前の世代から `dirty`（入力座標）の内側だけ変わったとき、
     /// 前の世代の拡大結果のうち影響する画素だけを計算し直す（`scale_bilinear_dirty`）。直前の世代を同じ寸法で
     /// 保持していなければ `get` と同じく全面を拡大する。戻り値の矩形は出力のうち書き換えた範囲（出力座標）。
-    #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn get_damaged<'a>(
         &'a mut self,
         src: &'a [u32],
         generation: u64,
-        sw: u32,
-        sh: u32,
-        dw: u32,
-        dh: u32,
+        (sw, sh): (u32, u32),
+        (dw, dh): (u32, u32),
         dirty: Rect,
     ) -> (&'a [u32], Rect) {
         if (sw, sh) == (dw, dh) {
@@ -166,11 +163,9 @@ impl ScaleCache {
             self.key = Some((generation, dw, dh));
             let touched = noiria_core::scale::scale_bilinear_dirty(
                 src,
-                sw as usize,
-                sh as usize,
+                (sw as usize, sh as usize),
                 &mut self.buf,
-                dw as usize,
-                dh as usize,
+                (dw as usize, dh as usize),
                 (
                     dirty.x as usize,
                     dirty.y as usize,
@@ -627,12 +622,12 @@ mod tests {
         };
         let mut c = ScaleCache::default();
         c.get(&a, 1, sw, sh, dw, dh);
-        let (px, r) = c.get_damaged(&b, 2, sw, sh, dw, dh, dirty);
+        let (px, r) = c.get_damaged(&b, 2, (sw, sh), (dw, dh), dirty);
         assert_eq!(px, &full(&b)[..]);
         assert!(r.w > 0 && r.w < dw && r.h > 0 && r.h < dh, "{r:?}");
         assert_eq!(c.scales, 1, "部分更新は全面の拡大として数えない");
 
-        let (px, r) = c.get_damaged(&a, 4, sw, sh, dw, dh, dirty);
+        let (px, r) = c.get_damaged(&a, 4, (sw, sh), (dw, dh), dirty);
         assert_eq!(px, &full(&a)[..]);
         assert_eq!((r.w, r.h, c.scales), (dw, dh, 2), "世代が飛んだら全面");
     }
