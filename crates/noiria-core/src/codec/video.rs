@@ -617,10 +617,26 @@ fn vp9_frame_to_rgba_bt601_into(frame: &vp9dec::Frame, rgba: &mut Vec<u8>) -> Re
                 "8-bit VP9 フレームの Y/U/V plane はすべて U8 である必要があります"
             );
             validate_vp9_plane_lengths(frame)?;
-            yuv_to_rgba_bt601_into(frame, rgba);
+            yuv::to_rgba_bt601_into(frame, rgba, yuv::simd_available());
             Ok(())
         }
-        10 | 12 => yuv_to_rgba_bt601_hbd_into(frame, rgba),
+        10 | 12 => {
+            ensure!(
+                matches!(
+                    (&frame.y, &frame.u, &frame.v),
+                    (
+                        vp9dec::PlaneData::U16(_),
+                        vp9dec::PlaneData::U16(_),
+                        vp9dec::PlaneData::U16(_)
+                    )
+                ),
+                "{}-bit VP9 フレームの Y/U/V plane はすべて U16 である必要があります",
+                frame.bit_depth
+            );
+            validate_vp9_plane_lengths(frame)?;
+            yuv::to_rgba_bt601_into(frame, rgba, yuv::simd_available());
+            Ok(())
+        }
         bit_depth => {
             bail!("VP9 の bit depth {bit_depth} は RGBA 変換非対応です（対応: 8/10/12-bit）")
         }
@@ -679,97 +695,361 @@ fn validate_vp9_plane_lengths(frame: &vp9dec::Frame) -> Result<()> {
     Ok(())
 }
 
-/// 8-bit YUV を straight alpha の RGBA8 へ変換し `rgba` へ書き込む（BT.601, limited range）。
-/// クロマは frame の `subsampling_x/y` に従い最近傍 (`x>>sub_x, y>>sub_y`) で
-/// アップサンプリングするので 4:2:0/4:2:2/4:4:0/4:4:4 のいずれにも対応する
-/// （係数は `vp9dec` の目視検収用 PNG 出力 `examples/decode_to_png.rs` と同じ）。
-/// 呼び出し側で `frame.bit_depth == 8` を保証していること（`as_u8` は 10/12-bit で panic）。
-fn yuv_to_rgba_bt601_into(frame: &vp9dec::Frame, rgba: &mut Vec<u8>) {
-    let w = frame.width as usize;
-    let h = frame.height as usize;
-    let sub_x = frame.subsampling_x;
-    let sub_y = frame.subsampling_y;
-    // クロマ平面の幅（サンプル数）: spec §8.9 の ((width + sub_x) >> sub_x)。
-    let uv_w = ((frame.width + sub_x) >> sub_x) as usize;
-    let y_plane = frame.y.as_u8();
-    let u_plane = frame.u.as_u8();
-    let v_plane = frame.v.as_u8();
+/// VP9 の YCbCr（BT.601, limited range）→ straight RGBA8 変換。
+///
+/// 係数は `vp9dec` の目視検収用 PNG 出力 `examples/decode_to_png.rs` と同じ 10 進 3 桁
+/// （1.164 / 1.596 / 0.392 / 0.813 / 2.017）。整数カーネルは各係数を `2^(20 - (bit_depth - 8))` 倍の
+/// 固定小数にし、`>> 20` で丸めるので、10/12-bit は 8-bit 相当へ縮尺した値として同じ式になる
+/// （Frame/IVF に伝達関数やマスタリング情報が無いため、PQ/HLG を推測せず決定的な SDR スケーリングに留める）。
+/// クロマは frame の `subsampling_x/y` に従い最近傍 (`x>>sub_x, y>>sub_y`) でアップサンプリングするので
+/// 4:2:0/4:2:2/4:4:0/4:4:4 のいずれにも対応する。AVX2 カーネルはスカラー版と同じ整数演算をレーンごとに
+/// 行うため出力はビット単位で一致する。
+mod yuv {
+    /// 固定小数の小数部ビット数。8-bit の 3 項の係数誤差の合計が 0.001 未満に収まり、
+    /// 12-bit の最大入力でも積和が i32 に収まる値。
+    const FRAC: i32 = 20;
 
-    rgba.resize(w * h * 4, 0);
-    for y in 0..h {
-        for x in 0..w {
-            let y_val = y_plane[y * w + x] as f32;
-            let cx = x >> sub_x;
-            let cy = y >> sub_y;
-            let u_val = u_plane[cy * uv_w + cx] as f32;
-            let v_val = v_plane[cy * uv_w + cx] as f32;
+    #[derive(Clone, Copy)]
+    pub(super) struct Coeffs {
+        y_off: i32,
+        c_off: i32,
+        max: i32,
+        cy: i32,
+        crv: i32,
+        cgu: i32,
+        cgv: i32,
+        cbu: i32,
+    }
 
-            let yy = 1.164 * (y_val - 16.0);
-            let cb = u_val - 128.0;
-            let cr = v_val - 128.0;
+    /// 1000 分率の係数 `milli` を、`depth_shift` ビット分の入力スケールを打ち消した固定小数へ丸める。
+    const fn fixed(milli: i64, depth_shift: u8) -> i32 {
+        (((milli << (FRAC as u8 - depth_shift)) + 500) / 1000) as i32
+    }
 
-            let r = yy + 1.596 * cr;
-            let g = yy - 0.392 * cb - 0.813 * cr;
-            let b = yy + 2.017 * cb;
-
-            let idx = (y * w + x) * 4;
-            rgba[idx] = clamp_u8(r);
-            rgba[idx + 1] = clamp_u8(g);
-            rgba[idx + 2] = clamp_u8(b);
-            rgba[idx + 3] = 255;
+    impl Coeffs {
+        pub(super) const fn bt601_limited(bit_depth: u8) -> Self {
+            let d = bit_depth - 8;
+            Self {
+                y_off: 16 << d,
+                c_off: 128 << d,
+                max: (1 << bit_depth) - 1,
+                cy: fixed(1164, d),
+                crv: fixed(1596, d),
+                cgu: fixed(392, d),
+                cgv: fixed(813, d),
+                cbu: fixed(2017, d),
+            }
         }
     }
-}
 
-fn yuv_to_rgba_bt601_hbd_into(frame: &vp9dec::Frame, rgba: &mut Vec<u8>) -> Result<()> {
-    let (y_plane, u_plane, v_plane) = match (&frame.y, &frame.u, &frame.v) {
-        (vp9dec::PlaneData::U16(y), vp9dec::PlaneData::U16(u), vp9dec::PlaneData::U16(v)) => {
-            (y.as_slice(), u.as_slice(), v.as_slice())
+    /// 1 画素ぶん。bit depth の範囲を超えるサンプル（壊れた Frame）は最大値へ飽和させる
+    /// （飽和させないと i32 の積和があふれる）。
+    #[cfg(test)]
+    pub(super) fn pixel(k: &Coeffs, y: i32, u: i32, v: i32) -> [u8; 4] {
+        pixel_with(k, y, chroma(k, u, v))
+    }
+
+    /// R/G/B それぞれへ足すクロマ項。横に並ぶ画素で共有できるよう輝度項と分ける
+    /// （整数の和なので、AVX2 版の `(yy - cb*cgu) - cr*cgv` と同じ値になる）。
+    #[inline(always)]
+    fn chroma(k: &Coeffs, u: i32, v: i32) -> [i32; 3] {
+        let cb = u.min(k.max) - k.c_off;
+        let cr = v.min(k.max) - k.c_off;
+        [cr * k.crv, -(cb * k.cgu) - cr * k.cgv, cb * k.cbu]
+    }
+
+    #[inline(always)]
+    fn pixel_with(k: &Coeffs, y: i32, c: [i32; 3]) -> [u8; 4] {
+        let yy = (y.min(k.max) - k.y_off) * k.cy + (1 << (FRAC - 1));
+        let ch = |t: i32| ((yy + t) >> FRAC).clamp(0, 255) as u8;
+        [ch(c[0]), ch(c[1]), ch(c[2]), 255]
+    }
+
+    fn row_scalar<T: Copy + Into<i32>>(
+        k: &Coeffs,
+        y_row: &[T],
+        u_row: &[T],
+        v_row: &[T],
+        sub_x: u32,
+        out: &mut [u8],
+    ) {
+        let px = out.as_chunks_mut::<4>().0;
+        if sub_x == 0 {
+            for (((p, &y), &u), &v) in px.iter_mut().zip(y_row).zip(u_row).zip(v_row) {
+                *p = pixel_with(k, y.into(), chroma(k, u.into(), v.into()));
+            }
+            return;
         }
-        _ => bail!(
-            "{}-bit VP9 フレームの Y/U/V plane はすべて U16 である必要があります",
-            frame.bit_depth
-        ),
-    };
-    validate_vp9_plane_lengths(frame)?;
-
-    let w = frame.width as usize;
-    let h = frame.height as usize;
-    let sub_x = frame.subsampling_x;
-    let sub_y = frame.subsampling_y;
-    let uv_w = ((frame.width + sub_x) >> sub_x) as usize;
-    let scale = (1u16 << (frame.bit_depth - 8)) as f32;
-
-    // Frame/IVF に伝達関数やマスタリング情報が無いため、PQ/HLG を推測せず決定的な SDR スケーリングに留める。
-    rgba.resize(w * h * 4, 0);
-    for y in 0..h {
-        for x in 0..w {
-            let y_val = y_plane[y * w + x] as f32 / scale;
-            let cx = x >> sub_x;
-            let cy = y >> sub_y;
-            let u_val = u_plane[cy * uv_w + cx] as f32 / scale;
-            let v_val = v_plane[cy * uv_w + cx] as f32 / scale;
-
-            let yy = 1.164 * (y_val - 16.0);
-            let cb = u_val - 128.0;
-            let cr = v_val - 128.0;
-
-            let r = yy + 1.596 * cr;
-            let g = yy - 0.392 * cb - 0.813 * cr;
-            let b = yy + 2.017 * cb;
-
-            let idx = (y * w + x) * 4;
-            rgba[idx] = clamp_u8(r);
-            rgba[idx + 1] = clamp_u8(g);
-            rgba[idx + 2] = clamp_u8(b);
-            rgba[idx + 3] = 255;
+        let (pairs, odd) = px.as_chunks_mut::<2>();
+        let (y_pairs, y_odd) = y_row.as_chunks::<2>();
+        let n = pairs
+            .len()
+            .min(y_pairs.len())
+            .min(u_row.len())
+            .min(v_row.len());
+        for (((p, ys), &u), &v) in pairs.iter_mut().zip(y_pairs).zip(u_row).zip(v_row) {
+            let c = chroma(k, u.into(), v.into());
+            p[0] = pixel_with(k, ys[0].into(), c);
+            p[1] = pixel_with(k, ys[1].into(), c);
+        }
+        if let (Some(p), Some(&y), Some(&u), Some(&v)) =
+            (odd.first_mut(), y_odd.first(), u_row.get(n), v_row.get(n))
+        {
+            *p = pixel_with(k, y.into(), chroma(k, u.into(), v.into()));
         }
     }
-    Ok(())
-}
 
-fn clamp_u8(v: f32) -> u8 {
-    v.round().clamp(0.0, 255.0) as u8
+    pub(super) fn simd_available() -> bool {
+        cfg_select! {
+            target_arch = "x86_64" => is_x86_feature_detected!("avx2"),
+            _ => false,
+        }
+    }
+
+    /// `frame` を `rgba` へ変換する。呼び出し側で bit depth と plane の型・長さを検査済みであること。
+    /// `simd` が true なら AVX2 を使う（`simd_available()` が true のときだけ渡すこと）。
+    pub(super) fn to_rgba_bt601_into(frame: &vp9dec::Frame, rgba: &mut Vec<u8>, simd: bool) {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        rgba.resize(w * h * 4, 0);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let k = Coeffs::bt601_limited(frame.bit_depth);
+        match (&frame.y, &frame.u, &frame.v) {
+            (vp9dec::PlaneData::U8(y), vp9dec::PlaneData::U8(u), vp9dec::PlaneData::U8(v)) => {
+                rows(frame, &k, y, u, v, rgba, |k, yr, ur, vr, sx, out| {
+                    #[cfg(target_arch = "x86_64")]
+                    if simd {
+                        // SAFETY: `simd` is only true when AVX2 was detected (`simd_available`).
+                        unsafe { avx2::row_u8(k, yr, ur, vr, sx, out) };
+                        return;
+                    }
+                    let _ = simd;
+                    row_scalar(k, yr, ur, vr, sx, out);
+                });
+            }
+            (vp9dec::PlaneData::U16(y), vp9dec::PlaneData::U16(u), vp9dec::PlaneData::U16(v)) => {
+                rows(frame, &k, y, u, v, rgba, |k, yr, ur, vr, sx, out| {
+                    #[cfg(target_arch = "x86_64")]
+                    if simd {
+                        // SAFETY: `simd` is only true when AVX2 was detected (`simd_available`).
+                        unsafe { avx2::row_u16(k, yr, ur, vr, sx, out) };
+                        return;
+                    }
+                    let _ = simd;
+                    row_scalar(k, yr, ur, vr, sx, out);
+                });
+            }
+            _ => unreachable!("plane の型は呼び出し側で検査済み"),
+        }
+    }
+
+    fn rows<T>(
+        frame: &vp9dec::Frame,
+        k: &Coeffs,
+        y_plane: &[T],
+        u_plane: &[T],
+        v_plane: &[T],
+        rgba: &mut [u8],
+        mut row: impl FnMut(&Coeffs, &[T], &[T], &[T], u32, &mut [u8]),
+    ) {
+        let w = frame.width as usize;
+        let sub_x = frame.subsampling_x;
+        let sub_y = frame.subsampling_y;
+        // クロマ平面の幅（サンプル数）: spec §8.9 の ((width + sub_x) >> sub_x)。
+        let uv_w = ((frame.width + sub_x) >> sub_x) as usize;
+        for (y, (out, y_row)) in rgba
+            .chunks_exact_mut(w * 4)
+            .zip(y_plane.chunks_exact(w))
+            .enumerate()
+        {
+            let c0 = (y >> sub_y) * uv_w;
+            row(
+                k,
+                y_row,
+                &u_plane[c0..c0 + uv_w],
+                &v_plane[c0..c0 + uv_w],
+                sub_x,
+                out,
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod avx2 {
+        use std::arch::x86_64::*;
+
+        use super::{Coeffs, FRAC, row_scalar};
+        use crate::x86::{load64, load128, store256};
+
+        struct Consts {
+            y_off: __m256i,
+            c_off: __m256i,
+            max: __m256i,
+            cy: __m256i,
+            crv: __m256i,
+            cgu: __m256i,
+            cgv: __m256i,
+            cbu: __m256i,
+            round: __m256i,
+            alpha: __m256i,
+            interleave: __m256i,
+        }
+
+        #[target_feature(enable = "avx2")]
+        fn consts(k: &Coeffs) -> Consts {
+            Consts {
+                y_off: _mm256_set1_epi32(k.y_off),
+                c_off: _mm256_set1_epi32(k.c_off),
+                max: _mm256_set1_epi32(k.max),
+                cy: _mm256_set1_epi32(k.cy),
+                crv: _mm256_set1_epi32(k.crv),
+                cgu: _mm256_set1_epi32(k.cgu),
+                cgv: _mm256_set1_epi32(k.cgv),
+                cbu: _mm256_set1_epi32(k.cbu),
+                round: _mm256_set1_epi32(1 << (FRAC - 1)),
+                alpha: _mm256_set1_epi32(255),
+                // packus 後の各 128 ビットレーン [r0..r3 g0..g3 b0..b3 a0..a3] を画素順の RGBA へ並べ替える。
+                interleave: _mm256_setr_epi8(
+                    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13,
+                    2, 6, 10, 14, 3, 7, 11, 15,
+                ),
+            }
+        }
+
+        /// 8 画素（i32 レーン）ぶんの `super::pixel`。飽和パック（i32→i16→u8）は値域 [-2^15, 2^15) で
+        /// `clamp(0, 255)` と同じ結果になり、`>> FRAC` 後の値はその範囲に収まる。
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        fn pixels8(c: &Consts, y: __m256i, u: __m256i, v: __m256i) -> __m256i {
+            let y = _mm256_min_epi32(y, c.max);
+            let u = _mm256_min_epi32(u, c.max);
+            let v = _mm256_min_epi32(v, c.max);
+            let yy = _mm256_add_epi32(
+                _mm256_mullo_epi32(_mm256_sub_epi32(y, c.y_off), c.cy),
+                c.round,
+            );
+            let cb = _mm256_sub_epi32(u, c.c_off);
+            let cr = _mm256_sub_epi32(v, c.c_off);
+            let r = _mm256_srai_epi32::<FRAC>(_mm256_add_epi32(yy, _mm256_mullo_epi32(cr, c.crv)));
+            let g = _mm256_srai_epi32::<FRAC>(_mm256_sub_epi32(
+                _mm256_sub_epi32(yy, _mm256_mullo_epi32(cb, c.cgu)),
+                _mm256_mullo_epi32(cr, c.cgv),
+            ));
+            let b = _mm256_srai_epi32::<FRAC>(_mm256_add_epi32(yy, _mm256_mullo_epi32(cb, c.cbu)));
+            let rg = _mm256_packs_epi32(r, g);
+            let ba = _mm256_packs_epi32(b, c.alpha);
+            _mm256_shuffle_epi8(_mm256_packus_epi16(rg, ba), c.interleave)
+        }
+
+        /// 4 サンプルを 2 倍に複製して 8 レーンへ（横方向 4:2:x の最近傍）。
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        fn dup4_u8(c: &[u8; 4]) -> __m256i {
+            let v = _mm_cvtsi32_si128(i32::from_le_bytes(*c));
+            _mm256_cvtepu8_epi32(_mm_unpacklo_epi8(v, v))
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        fn dup4_u16(c: &[u16; 4]) -> __m256i {
+            let bits = u64::from(c[0])
+                | (u64::from(c[1]) << 16)
+                | (u64::from(c[2]) << 32)
+                | (u64::from(c[3]) << 48);
+            let v = _mm_cvtsi64_si128(bits as i64);
+            _mm256_cvtepu16_epi32(_mm_unpacklo_epi16(v, v))
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub(super) fn row_u8(
+            k: &Coeffs,
+            y_row: &[u8],
+            u_row: &[u8],
+            v_row: &[u8],
+            sub_x: u32,
+            out: &mut [u8],
+        ) {
+            let c = consts(k);
+            let (y_chunks, _) = y_row.as_chunks::<8>();
+            let (out_chunks, _) = out.as_chunks_mut::<32>();
+            let mut n = y_chunks.len().min(out_chunks.len());
+            if sub_x == 1 {
+                let (u4, _) = u_row.as_chunks::<4>();
+                let (v4, _) = v_row.as_chunks::<4>();
+                n = n.min(u4.len()).min(v4.len());
+                for (((o, y), u), v) in out_chunks.iter_mut().zip(y_chunks).zip(u4).zip(v4) {
+                    let yv = _mm256_cvtepu8_epi32(load64(y));
+                    store256(o, pixels8(&c, yv, dup4_u8(u), dup4_u8(v)));
+                }
+            } else {
+                let (u8s, _) = u_row.as_chunks::<8>();
+                let (v8s, _) = v_row.as_chunks::<8>();
+                n = n.min(u8s.len()).min(v8s.len());
+                for (((o, y), u), v) in out_chunks.iter_mut().zip(y_chunks).zip(u8s).zip(v8s) {
+                    let yv = _mm256_cvtepu8_epi32(load64(y));
+                    let uv = _mm256_cvtepu8_epi32(load64(u));
+                    let vv = _mm256_cvtepu8_epi32(load64(v));
+                    store256(o, pixels8(&c, yv, uv, vv));
+                }
+            }
+            let done = n * 8;
+            let c0 = done >> sub_x;
+            row_scalar(
+                k,
+                &y_row[done..],
+                &u_row[c0..],
+                &v_row[c0..],
+                sub_x,
+                &mut out[done * 4..],
+            );
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub(super) fn row_u16(
+            k: &Coeffs,
+            y_row: &[u16],
+            u_row: &[u16],
+            v_row: &[u16],
+            sub_x: u32,
+            out: &mut [u8],
+        ) {
+            let c = consts(k);
+            let (y_chunks, _) = y_row.as_chunks::<8>();
+            let (out_chunks, _) = out.as_chunks_mut::<32>();
+            let mut n = y_chunks.len().min(out_chunks.len());
+            if sub_x == 1 {
+                let (u4, _) = u_row.as_chunks::<4>();
+                let (v4, _) = v_row.as_chunks::<4>();
+                n = n.min(u4.len()).min(v4.len());
+                for (((o, y), u), v) in out_chunks.iter_mut().zip(y_chunks).zip(u4).zip(v4) {
+                    let yv = _mm256_cvtepu16_epi32(load128(y));
+                    store256(o, pixels8(&c, yv, dup4_u16(u), dup4_u16(v)));
+                }
+            } else {
+                let (u8s, _) = u_row.as_chunks::<8>();
+                let (v8s, _) = v_row.as_chunks::<8>();
+                n = n.min(u8s.len()).min(v8s.len());
+                for (((o, y), u), v) in out_chunks.iter_mut().zip(y_chunks).zip(u8s).zip(v8s) {
+                    let yv = _mm256_cvtepu16_epi32(load128(y));
+                    let uv = _mm256_cvtepu16_epi32(load128(u));
+                    let vv = _mm256_cvtepu16_epi32(load128(v));
+                    store256(o, pixels8(&c, yv, uv, vv));
+                }
+            }
+            let done = n * 8;
+            let c0 = done >> sub_x;
+            row_scalar(
+                k,
+                &y_row[done..],
+                &u_row[c0..],
+                &v_row[c0..],
+                sub_x,
+                &mut out[done * 4..],
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -902,6 +1182,143 @@ mod tests {
         assert_eq!(rgba_pixel(&rgba, 3, 2, 0), [233, 78, 130, 255]);
         assert_eq!(rgba_pixel(&rgba, 3, 0, 1), [28, 182, 130, 255]);
         assert_eq!(rgba_pixel(&rgba, 3, 2, 1), [130, 130, 130, 255]);
+    }
+
+    /// 整数カーネル導入前の f32 実装（1 画素ぶん）。整数カーネルの誤差の基準。
+    fn f32_reference(y_val: f32, u_val: f32, v_val: f32) -> [u8; 4] {
+        let clamp_u8 = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+        let yy = 1.164 * (y_val - 16.0);
+        let cb = u_val - 128.0;
+        let cr = v_val - 128.0;
+        let r = yy + 1.596 * cr;
+        let g = yy - 0.392 * cb - 0.813 * cr;
+        let b = yy + 2.017 * cb;
+        [clamp_u8(r), clamp_u8(g), clamp_u8(b), 255]
+    }
+
+    /// (最大誤差, 1 LSB ずれたチャンネル数, 比較したチャンネル数)
+    fn integer_vs_f32(bit_depth: u8, ys: &[u16], cs: &[u16]) -> (u8, usize, usize) {
+        let k = yuv::Coeffs::bt601_limited(bit_depth);
+        let scale = (1u32 << (bit_depth - 8)) as f32;
+        let (mut max_err, mut off_by_one, mut total) = (0u8, 0usize, 0usize);
+        for &y in ys {
+            for &u in cs {
+                for &v in cs {
+                    let got = yuv::pixel(&k, y.into(), u.into(), v.into());
+                    let want = f32_reference(y as f32 / scale, u as f32 / scale, v as f32 / scale);
+                    for (g, w) in got.iter().zip(&want) {
+                        let err = g.abs_diff(*w);
+                        max_err = max_err.max(err);
+                        off_by_one += usize::from(err != 0);
+                        total += 1;
+                    }
+                }
+            }
+        }
+        (max_err, off_by_one, total)
+    }
+
+    /// 8-bit の全 (Y, Cb, Cr) で、整数カーネルと f32 実装はどちらも 10 進係数の真値を正しく丸めた値に一致し、
+    /// 食い違うのは真値が x.5 ちょうど（両者の係数表現誤差でどちらへも丸まる）のチャンネルだけで、その差も 1。
+    #[test]
+    fn yuv_integer_kernel_matches_f32_except_exact_ties_for_every_8bit_triple() {
+        let k = yuv::Coeffs::bt601_limited(8);
+        let rounded = |n: i32| (n + 500).div_euclid(1000).clamp(0, 255) as u8;
+        for y in 0..=255i32 {
+            for u in 0..=255i32 {
+                for v in 0..=255i32 {
+                    let got = yuv::pixel(&k, y, u, v);
+                    let f32_px = f32_reference(y as f32, u as f32, v as f32);
+                    let (yy, cb, cr) = (1164 * (y - 16), u - 128, v - 128);
+                    let milli = [yy + 1596 * cr, yy - 392 * cb - 813 * cr, yy + 2017 * cb];
+                    for c in 0..3 {
+                        if milli[c].rem_euclid(1000) == 500 {
+                            assert!(got[c].abs_diff(f32_px[c]) <= 1, "({y},{u},{v})[{c}]");
+                        } else {
+                            let want = rounded(milli[c]);
+                            assert_eq!((got[c], f32_px[c]), (want, want), "({y},{u},{v})[{c}]");
+                        }
+                    }
+                    assert_eq!(got[3], 255);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn yuv_integer_kernel_is_within_one_lsb_of_f32_at_10_and_12_bit() {
+        for (bit_depth, y_step, c_step) in [(10u8, 1usize, 9usize), (12, 5, 37)] {
+            let max = (1u16 << bit_depth) - 1;
+            let ys: Vec<u16> = (0..=max).step_by(y_step).chain([max]).collect();
+            let cs: Vec<u16> = (0..=max).step_by(c_step).chain([max]).collect();
+            let (max_err, off, total) = integer_vs_f32(bit_depth, &ys, &cs);
+            assert!(max_err <= 1, "{bit_depth}-bit: 最大誤差 {max_err}");
+            assert!(
+                off * 1_000 < total,
+                "{bit_depth}-bit: {off}/{total} チャンネルがずれた"
+            );
+        }
+    }
+
+    /// AVX2 カーネルはスカラー整数カーネルとビット単位で一致する（全サブサンプリング・端数幅・
+    /// bit depth を超える壊れたサンプルを含む）。
+    #[test]
+    fn yuv_avx2_kernel_matches_scalar_bit_exactly() {
+        if !yuv::simd_available() {
+            return;
+        }
+        let mut rng = crate::test_support::Lcg(0x005E_ED0F_1DE0);
+        for bit_depth in [8u8, 10, 12] {
+            for (sub_x, sub_y) in [(0u32, 0u32), (1, 0), (0, 1), (1, 1)] {
+                for (w, h) in [
+                    (1u32, 1u32),
+                    (7, 3),
+                    (8, 2),
+                    (9, 5),
+                    (31, 4),
+                    (33, 3),
+                    (64, 2),
+                ] {
+                    let uv_w = ((w + sub_x) >> sub_x) as usize;
+                    let uv_h = ((h + sub_y) >> sub_y) as usize;
+                    let mut plane = |n: usize| -> Vec<u16> {
+                        (0..n)
+                            .map(|_| match bit_depth {
+                                8 => rng.below(256) as u16,
+                                // 範囲外（壊れた Frame）も混ぜて飽和の一致まで確かめる。
+                                _ => rng.next() as u16,
+                            })
+                            .collect()
+                    };
+                    let (y, u, v) = (
+                        plane(w as usize * h as usize),
+                        plane(uv_w * uv_h),
+                        plane(uv_w * uv_h),
+                    );
+                    let data = |p: Vec<u16>| match bit_depth {
+                        8 => vp9dec::PlaneData::U8(p.into_iter().map(|s| s as u8).collect()),
+                        _ => vp9dec::PlaneData::U16(p),
+                    };
+                    let frame = vp9dec::Frame {
+                        width: w,
+                        height: h,
+                        bit_depth,
+                        subsampling_x: sub_x,
+                        subsampling_y: sub_y,
+                        y: data(y),
+                        u: data(u),
+                        v: data(v),
+                    };
+                    let (mut scalar, mut simd) = (Vec::new(), Vec::new());
+                    yuv::to_rgba_bt601_into(&frame, &mut scalar, false);
+                    yuv::to_rgba_bt601_into(&frame, &mut simd, true);
+                    assert_eq!(
+                        scalar, simd,
+                        "{bit_depth}-bit sub=({sub_x},{sub_y}) {w}x{h}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

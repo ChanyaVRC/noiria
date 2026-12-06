@@ -396,22 +396,38 @@ pub fn size_q6(px_per_em: f32) -> u32 {
     (px_per_em.max(0.0) * 64.0).round() as u32
 }
 
-/// (glyph_id, size_q6) をキーにした固定容量の LRU キャッシュ。F3 でのグリフ再利用に使う。
-/// 1 フォントにつき 1 インスタンスを想定（キーに font_id を含まないため、複数フォント
-/// で共有する場合は呼び出し側でフォントごとにインスタンスを分けること）。
+/// (glyph_id, size_q6) をキーにした、グリフ数とマスクの総バイト数の両方で上限を持つ LRU キャッシュ。
+/// F3 でのグリフ再利用に使う。1 フォントにつき 1 インスタンスを想定（キーに font_id を含まないため、
+/// 複数フォントで共有する場合は呼び出し側でフォントごとにインスタンスを分けること）。
 pub struct GlyphCache {
     capacity: usize,
+    max_bytes: usize,
+    bytes: usize,
     map: HashMap<(u16, u32), (GlyphMask, u64)>,
     tick: u64,
 }
 
 impl GlyphCache {
+    /// グリフ数だけで上限を持つキャッシュ。
     pub fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, usize::MAX)
+    }
+
+    /// グリフ数 `capacity` とマスクの総バイト数 `max_bytes` の両方で上限を持つキャッシュ。
+    /// 1 枚で `max_bytes` を超えるマスクも返すために格納し、そのとき他のグリフはすべて追い出す。
+    pub fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            max_bytes,
+            bytes: 0,
             map: HashMap::new(),
             tick: 0,
         }
+    }
+
+    /// 格納しているマスクの総バイト数。
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn len(&self) -> usize {
@@ -439,12 +455,21 @@ impl GlyphCache {
         if let Some((_, t)) = self.map.get_mut(&key) {
             *t = tick;
         } else {
-            if self.map.len() >= self.capacity
-                && let Some((&evict, _)) = self.map.iter().min_by_key(|(_, (_, t))| *t)
+            let mask = make();
+            let sz = mask.data.len();
+            while !self.map.is_empty()
+                && (self.map.len() >= self.capacity
+                    || self.bytes.saturating_add(sz) > self.max_bytes)
             {
-                self.map.remove(&evict);
+                let Some((&evict, _)) = self.map.iter().min_by_key(|(_, (_, t))| *t) else {
+                    break;
+                };
+                if let Some((m, _)) = self.map.remove(&evict) {
+                    self.bytes -= m.data.len();
+                }
             }
-            self.map.insert(key, (make(), tick));
+            self.bytes += sz;
+            self.map.insert(key, (mask, tick));
         }
         &self.map.get(&key).expect("直前に挿入済み").0
     }

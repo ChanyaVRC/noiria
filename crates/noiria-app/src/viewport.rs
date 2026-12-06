@@ -5,6 +5,8 @@
 
 #![cfg_attr(windows, allow(dead_code))]
 
+use noiria_core::pixmap::Rect;
+
 /// クライアント領域内でゲームフレームを表示する矩形（クライアント座標、px）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Viewport {
@@ -97,6 +99,8 @@ fn scale_threads() -> usize {
 pub(crate) struct ScaleCache {
     buf: Vec<u32>,
     key: Option<(u64, u32, u32)>,
+    /// `buf` の拡大元の寸法。
+    src_size: (u32, u32),
     /// 拡大を実際に行った回数（キャッシュが効いているかのテスト用）。
     pub(crate) scales: u32,
 }
@@ -134,9 +138,61 @@ impl ScaleCache {
                 scale_threads(),
             );
             self.key = Some(key);
+            self.src_size = (sw, sh);
             self.scales += 1;
         }
         &self.buf
+    }
+
+    /// `get` の部分更新版: 世代 `generation` の `src` が直前の世代から `dirty`（入力座標）の内側だけ変わったとき、
+    /// 前の世代の拡大結果のうち影響する画素だけを計算し直す（`scale_bilinear_dirty`）。直前の世代を同じ寸法で
+    /// 保持していなければ `get` と同じく全面を拡大する。戻り値の矩形は出力のうち書き換えた範囲（出力座標）。
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn get_damaged<'a>(
+        &'a mut self,
+        src: &'a [u32],
+        generation: u64,
+        sw: u32,
+        sh: u32,
+        dw: u32,
+        dh: u32,
+        dirty: Rect,
+    ) -> (&'a [u32], Rect) {
+        if (sw, sh) == (dw, dh) {
+            return (self.get(src, generation, sw, sh, dw, dh), dirty);
+        }
+        if self.key == Some((generation.wrapping_sub(1), dw, dh)) && self.src_size == (sw, sh) {
+            self.key = Some((generation, dw, dh));
+            let touched = noiria_core::scale::scale_bilinear_dirty(
+                src,
+                sw as usize,
+                sh as usize,
+                &mut self.buf,
+                dw as usize,
+                dh as usize,
+                (
+                    dirty.x as usize,
+                    dirty.y as usize,
+                    dirty.w as usize,
+                    dirty.h as usize,
+                ),
+            );
+            let r = touched.map_or(Rect::default(), |(x, y, w, h)| Rect {
+                x: x as u32,
+                y: y as u32,
+                w: w as u32,
+                h: h as u32,
+            });
+            return (&self.buf, r);
+        }
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: dw,
+            h: dh,
+        };
+        (self.get(src, generation, sw, sh, dw, dh), full)
     }
 }
 
@@ -536,5 +592,48 @@ mod tests {
         assert_eq!(big.len(), 128);
         c.get(&src, 1, 8, 4, 16, 8);
         assert_eq!(c.scales, 1);
+    }
+
+    /// 直前の世代を拡大済みなら、変わった入力矩形に依存する出力だけを描き直し、結果は全面の拡大と一致する。
+    /// 世代が飛んだ・寸法が変わったときは全面を拡大し直す。
+    #[test]
+    fn scale_cache_updates_only_the_damaged_part_of_the_next_generation() {
+        let (sw, sh, dw, dh) = (64u32, 36u32, 150u32, 80u32);
+        let a = gradient(sw, sh);
+        let mut b = a.clone();
+        let dirty = Rect {
+            x: 10,
+            y: 5,
+            w: 7,
+            h: 3,
+        };
+        for y in dirty.y..dirty.y + dirty.h {
+            for x in dirty.x..dirty.x + dirty.w {
+                b[(y * sw + x) as usize] ^= 0x00FF_00FF;
+            }
+        }
+        let full = |src: &[u32]| {
+            let mut out = vec![0u32; (dw * dh) as usize];
+            noiria_core::scale::scale_bilinear(
+                src,
+                sw as usize,
+                sh as usize,
+                &mut out,
+                dw as usize,
+                dh as usize,
+                1,
+            );
+            out
+        };
+        let mut c = ScaleCache::default();
+        c.get(&a, 1, sw, sh, dw, dh);
+        let (px, r) = c.get_damaged(&b, 2, sw, sh, dw, dh, dirty);
+        assert_eq!(px, &full(&b)[..]);
+        assert!(r.w > 0 && r.w < dw && r.h > 0 && r.h < dh, "{r:?}");
+        assert_eq!(c.scales, 1, "部分更新は全面の拡大として数えない");
+
+        let (px, r) = c.get_damaged(&a, 4, sw, sh, dw, dh, dirty);
+        assert_eq!(px, &full(&a)[..]);
+        assert_eq!((r.w, r.h, c.scales), (dw, dh, 2), "世代が飛んだら全面");
     }
 }

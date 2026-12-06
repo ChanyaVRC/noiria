@@ -2,6 +2,9 @@
 //! 同じ背景・立ち絵・パネルを毎回ディスク読込・PNG 復号・再描画しないためのもの。値は
 //! `Arc<Pixmap>` なので、ヒットしたレイヤは画素を複製せず共有する（レイヤ側も `Arc<Pixmap>` を持つ）。
 //!
+//! 上限: 各キャッシュはバイト数で上限を持ち、その合計が総予算（既定 184 MiB、環境変数
+//! `NOIRIA_CACHE_MB` で MiB 単位に変更でき、各上限は既定の比率のまま伸縮する）になる。
+//!
 //! 無効化: 通常画像・縮小画像はゲーム資産が実行中に変わらない前提でパス等を鍵にする。
 //! パネルは「仕様の数値列そのもの」が鍵なので古くならない。サムネイルは鍵にファイルの
 //! 更新時刻と長さを含め、`thumb_save` / `save_delete` では明示的にスロットごと捨てる（同一
@@ -29,14 +32,21 @@ pub(crate) fn load_image_checked(game_dir: &GameDir, path: &str) -> Result<Pixma
     Ok(pixmap)
 }
 
-/// バイト上限付き LRU に載せる値の占有バイト数を返すトレイト。
+/// バイト上限付き LRU に載せる値のトレイト。
 pub(crate) trait ByteSized {
+    /// 占有バイト数。
     fn byte_size(&self) -> usize;
+    /// キャッシュの外（表示中のレイヤなど）からも参照されているか。
+    fn in_use(&self) -> bool;
 }
 
 impl ByteSized for Arc<Pixmap> {
     fn byte_size(&self) -> usize {
         self.data.len()
+    }
+
+    fn in_use(&self) -> bool {
+        Arc::strong_count(self) > 1
     }
 }
 
@@ -44,9 +54,17 @@ impl ByteSized for Arc<Vec<u8>> {
     fn byte_size(&self) -> usize {
         self.len()
     }
+
+    fn in_use(&self) -> bool {
+        Arc::strong_count(self) > 1
+    }
 }
 
 /// 総バイト数で上限を持つ汎用 LRU（エントリ数は数十個なので、追い出しは最古の走査で足りる）。
+///
+/// 上限にはキャッシュの外からも参照中の値も数えるが、それらは追い出さない。追い出してもメモリは
+/// 減らず、表示中の画像を次に要求されたときに再デコードして同じ画素を二重に持つことになるため。
+/// 参照中の値だけで上限を超えている間は、上限を超えたまま保持する。
 pub(crate) struct ByteLru<K: Eq + Hash + Clone, V: Clone + ByteSized> {
     map: HashMap<K, (V, u64)>,
     bytes: usize,
@@ -92,6 +110,7 @@ impl<K: Eq + Hash + Clone, V: Clone + ByteSized> ByteLru<K, V> {
             let Some(oldest) = self
                 .map
                 .iter()
+                .filter(|(_, (v, _))| !v.in_use())
                 .min_by_key(|(_, (_, t))| *t)
                 .map(|(k, _)| k.clone())
             else {
@@ -161,7 +180,25 @@ pub(crate) struct SizedPathKey {
     pub(crate) h: u32,
 }
 
+const PANEL_CACHE_MAX_BYTES: usize = 64 << 20;
+const THUMB_CACHE_MAX_BYTES: usize = 16 << 20;
+const SCALED_CACHE_MAX_BYTES: usize = 24 << 20;
 pub(crate) const IMAGE_CACHE_MAX_BYTES: usize = 64 << 20;
+const RULE_CACHE_MAX_BYTES: usize = 16 << 20;
+
+/// 画像系キャッシュの総予算の既定値（各キャッシュの既定上限の合計）。
+pub(crate) const DEFAULT_CACHE_BUDGET: usize = PANEL_CACHE_MAX_BYTES
+    + THUMB_CACHE_MAX_BYTES
+    + SCALED_CACHE_MAX_BYTES
+    + IMAGE_CACHE_MAX_BYTES
+    + RULE_CACHE_MAX_BYTES;
+
+/// `NOIRIA_CACHE_MB` の値（MiB 単位の正の整数）を総予算のバイト数にする。未設定・不正値は既定値。
+fn parse_cache_budget_mb(v: Option<&str>) -> usize {
+    v.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&mb| mb > 0)
+        .map_or(DEFAULT_CACHE_BUDGET, |mb| mb.saturating_mul(1 << 20))
+}
 
 pub(crate) struct UiCaches {
     pub(crate) panels: PixmapLru<PanelKey>,
@@ -173,12 +210,24 @@ pub(crate) struct UiCaches {
 
 impl UiCaches {
     pub(crate) fn new() -> Self {
+        Self::with_budget(parse_cache_budget_mb(
+            std::env::var("NOIRIA_CACHE_MB").ok().as_deref(),
+        ))
+    }
+
+    /// 総予算 `budget` バイトを各キャッシュへ既定の比率で配る。
+    pub(crate) fn with_budget(budget: usize) -> Self {
+        let cap = |default: usize| {
+            (default as u128 * budget as u128 / DEFAULT_CACHE_BUDGET as u128)
+                .try_into()
+                .unwrap_or(usize::MAX)
+        };
         Self {
-            panels: PixmapLru::new(64 << 20),
-            thumbs: PixmapLru::new(16 << 20),
-            scaled: PixmapLru::new(24 << 20),
-            images: PixmapLru::new(IMAGE_CACHE_MAX_BYTES),
-            rules: RuleLru::new(16 << 20),
+            panels: PixmapLru::new(cap(PANEL_CACHE_MAX_BYTES)),
+            thumbs: PixmapLru::new(cap(THUMB_CACHE_MAX_BYTES)),
+            scaled: PixmapLru::new(cap(SCALED_CACHE_MAX_BYTES)),
+            images: PixmapLru::new(cap(IMAGE_CACHE_MAX_BYTES)),
+            rules: RuleLru::new(cap(RULE_CACHE_MAX_BYTES)),
         }
     }
 
@@ -635,7 +684,7 @@ mod tests {
         let cache = Mutex::new(ui);
 
         let a = load_image_cached(&cache, &game_dir, "img/0.png").unwrap();
-        let _b = load_image_cached(&cache, &game_dir, "img/1.png").unwrap();
+        load_image_cached(&cache, &game_dir, "img/1.png").unwrap();
         let a2 = load_image_cached(&cache, &game_dir, "img/0.png").unwrap();
         assert!(Arc::ptr_eq(&a, &a2));
 
@@ -648,5 +697,62 @@ mod tests {
         assert!(guard.images.get("img/2.png").is_some());
         drop(guard);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 表示中（キャッシュ外からも参照中）の画像は上限を超えても追い出さず、再要求で同じ画素を
+    /// 共有する。参照が無くなれば次の挿入で LRU として追い出される。
+    #[test]
+    fn values_still_in_use_are_kept_over_the_cap_and_evicted_once_released() {
+        let mut c: PixmapLru<u32> = PixmapLru::new(2 * 16 * 4);
+        let shown = px(4, 4);
+        c.insert(1, shown.clone());
+        c.insert(2, px(4, 4));
+        c.insert(3, px(4, 4));
+        assert!(c.get(&2).is_none(), "参照の無い最古の 2 が先に落ちる");
+        let again = c.get(&1).expect("表示中の 1 は残る");
+        assert!(Arc::ptr_eq(&shown, &again));
+        drop(again);
+
+        let held: Vec<_> = (10..13).map(|k| (k, px(4, 4))).collect();
+        for (k, p) in &held {
+            c.insert(*k, p.clone());
+        }
+        assert_eq!(c.len(), 4, "参照中の 1・10・11・12 は上限を超えても残る");
+        assert!(c.get(&3).is_none());
+        assert_eq!(c.bytes(), 4 * 16 * 4);
+
+        drop(held);
+        drop(shown);
+        c.insert(20, px(4, 4));
+        assert_eq!(c.bytes(), 2 * 16 * 4, "参照が無くなれば上限まで戻る");
+        assert!(c.get(&20).is_some() && c.get(&12).is_some());
+    }
+
+    #[test]
+    fn cache_budget_scales_every_cap_and_comes_from_noiria_cache_mb() {
+        assert_eq!(parse_cache_budget_mb(None), DEFAULT_CACHE_BUDGET);
+        assert_eq!(parse_cache_budget_mb(Some(" 512 ")), 512 << 20);
+        for bad in ["0", "-1", "abc", ""] {
+            assert_eq!(
+                parse_cache_budget_mb(Some(bad)),
+                DEFAULT_CACHE_BUDGET,
+                "{bad:?}"
+            );
+        }
+        let d = UiCaches::with_budget(DEFAULT_CACHE_BUDGET);
+        assert_eq!(d.images.cap_bytes, IMAGE_CACHE_MAX_BYTES);
+        assert_eq!(d.scaled.cap_bytes, SCALED_CACHE_MAX_BYTES);
+        let half = UiCaches::with_budget(DEFAULT_CACHE_BUDGET / 2);
+        let caps = |c: &UiCaches| {
+            [
+                c.panels.cap_bytes,
+                c.thumbs.cap_bytes,
+                c.scaled.cap_bytes,
+                c.images.cap_bytes,
+                c.rules.cap_bytes,
+            ]
+        };
+        assert_eq!(caps(&half).map(|b| b * 2), caps(&d));
+        assert_eq!(caps(&d).iter().sum::<usize>(), DEFAULT_CACHE_BUDGET);
     }
 }

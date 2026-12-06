@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use noiria_core::compose::{ComposeBufs, compose_frame};
-use noiria_core::pixmap::Pixmap;
+use noiria_core::compose::ComposeBufs;
+use noiria_core::pixmap::{Pixmap, Rect};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -155,6 +155,28 @@ impl WindowShared {
         let scaled = cache.get(&frame, self.frame_gen.get(), fw, fh, vp.w, vp.h);
         let spent = t0.elapsed();
         (f(scaled, vp.w, vp.h), spent)
+    }
+
+    /// `with_display` の部分更新版: 直前に表示したフレームから `dirty`（フレーム座標）の内側だけが変わったとき、
+    /// 表示用バッファと、その中で変わった矩形（表示用バッファの座標）を `f` へ渡す。拡大済みバッファが直前の
+    /// フレームのものでなければ全面を拡大し、矩形も全面になる。
+    fn with_display_damaged<R>(
+        &self,
+        dirty: Rect,
+        f: impl FnOnce(&[u32], u32, u32, Rect) -> R,
+    ) -> (R, Duration) {
+        let vp = self.viewport();
+        let (fw, fh) = self.last_frame_size.get();
+        let frame = self.last_frame.borrow();
+        if fw == 0 || fh == 0 || (vp.w == fw && vp.h == fh) || vp.w == 0 || vp.h == 0 {
+            return (f(&frame, fw, fh, dirty), Duration::ZERO);
+        }
+        let t0 = Instant::now();
+        let mut cache = self.scaled.borrow_mut();
+        let (scaled, r) =
+            cache.get_damaged(&frame, self.frame_gen.get(), fw, fh, vp.w, vp.h, dirty);
+        let spent = t0.elapsed();
+        (f(scaled, vp.w, vp.h, r), spent)
     }
 
     fn now_ms(&self) -> f64 {
@@ -351,10 +373,59 @@ fn blit_dc(hdc: HDC, buf: &[u32], fw: u32, fh: u32, cw: u32, ch: u32, vp: Viewpo
     }
 }
 
-/// 現在の合成フレームをウィンドウへ present する。合成結果は WM_PAINT による
-/// 再描画のために `WindowShared::last_frame` へも保存する。
-fn present(hwnd: HWND, shared: &WindowShared, frame: &Pixmap) {
-    present_timed(hwnd, shared, frame);
+/// フレームバッファ（BGRX u32 列, `bw`×`bh`、等倍でビューポートへ置く）のうち `r` の内側だけを転送する。
+/// 黒帯は描き直さない（帯は窓のサイズが変わったときの全面の転送・WM_PAINT で描く）。
+fn blit_dc_rect(hdc: HDC, buf: &[u32], bw: u32, bh: u32, vp: Viewport, r: Rect) {
+    if r.is_empty()
+        || vp.w == 0
+        || vp.h == 0
+        || r.x.saturating_add(r.w) > bw
+        || r.y.saturating_add(r.h) > bh
+        || buf.len() < bw as usize * bh as usize
+    {
+        return;
+    }
+    // 矩形の行だけを高さ r.h のトップダウン DIB として渡し、YSrc=0・全高で転送する。全体の DIB の途中の行を
+    // 転送元にすると、トップダウン DIB での YSrc の基準（上端か下端か）の解釈に結果が左右されるため。
+    let band = &buf[r.y as usize * bw as usize..(r.y + r.h) as usize * bw as usize];
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bw as i32,
+            biHeight: -(r.h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0, // BI_RGB
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: `hdc` は呼び出し側が有効に保つ。`bmi` はスタック上で呼び出しの間生きており、`band` は
+    // `bw`×`r.h` 画素ちょうどで、転送元の矩形 (r.x, 0, r.w, r.h) はその内側（上の検査）。
+    unsafe {
+        SetStretchBltMode(hdc, COLORONCOLOR);
+        StretchDIBits(
+            hdc,
+            vp.x + r.x as i32,
+            vp.y + r.y as i32,
+            r.w as i32,
+            r.h as i32,
+            r.x as i32,
+            0,
+            r.w as i32,
+            r.h as i32,
+            Some(band.as_ptr() as *const c_void),
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+}
+
+/// 合成フレームをウィンドウへ present する。`damage` は前回 present したフレームから変わった矩形で、
+/// その内側だけを変換・拡大・転送する。合成結果は WM_PAINT による再描画のために `WindowShared::last_frame` へも保存する。
+fn present(hwnd: HWND, shared: &WindowShared, frame: &Pixmap, damage: Rect) {
+    present_timed(hwnd, shared, frame, damage);
 }
 
 /// `present` と同じで、（BGRX 変換, 拡大, 転送, 転送のメモリ DC 版）の所要時間を返す（`NOIRIA_PROF` 用）。
@@ -362,13 +433,30 @@ fn present_timed(
     hwnd: HWND,
     shared: &WindowShared,
     frame: &Pixmap,
+    damage: Rect,
 ) -> (Duration, Duration, Duration, Duration) {
     let t0 = Instant::now();
-    {
+    let full = Rect {
+        x: 0,
+        y: 0,
+        w: frame.width,
+        h: frame.height,
+    };
+    let partial = {
         let mut buf = shared.last_frame.borrow_mut();
-        buf.resize((frame.width as usize) * (frame.height as usize), 0);
-        frame.to_bgrx_u32(&mut buf);
-    }
+        let n = (frame.width as usize) * (frame.height as usize);
+        if damage != full
+            && buf.len() == n
+            && shared.last_frame_size.get() == (frame.width, frame.height)
+        {
+            frame.to_bgrx_u32_rect(&mut buf, damage);
+            true
+        } else {
+            buf.resize(n, 0);
+            frame.to_bgrx_u32(&mut buf);
+            false
+        }
+    };
     shared.last_frame_size.set((frame.width, frame.height));
     shared.frame_gen.set(shared.frame_gen.get() + 1);
     let convert = t0.elapsed();
@@ -380,7 +468,17 @@ fn present_timed(
     let hdc = unsafe { GetDC(Some(hwnd)) };
     if !hdc.is_invalid() {
         let vp = shared.viewport();
-        let (_, spent) = shared.with_display(|buf, w, h| blit_dc(hdc, buf, w, h, cw, ch, vp));
+        let (_, spent) = if partial {
+            shared.with_display_damaged(damage, |buf, w, h, r| {
+                if (r.w, r.h) == (w, h) {
+                    blit_dc(hdc, buf, w, h, cw, ch, vp);
+                } else {
+                    blit_dc_rect(hdc, buf, w, h, vp, r);
+                }
+            })
+        } else {
+            shared.with_display(|buf, w, h| blit_dc(hdc, buf, w, h, cw, ch, vp))
+        };
         scale = spent;
         // SAFETY: 直前に同じ `hwnd` で取得した有効な DC を解放する（以後使わない）。
         unsafe {
@@ -1011,7 +1109,6 @@ struct FrameLoop {
     user_rx: crossbeam_channel::Receiver<UserEvent>,
     start: Instant,
     bufs: ComposeBufs,
-    frame: Pixmap,
     last_drawn_revision: u64,
     /// 動き（文字送り・tween 等）が終わった直後の周期でも 1 回描く。終わった周期では animating が false で
     /// revision も変わらないので、描かないと最後のグリフ（文字送りの末尾の 」 など）が次の更新まで出ない。
@@ -1113,10 +1210,13 @@ fn tick(hwnd: HWND, shared: &WindowShared) -> Duration {
     if let Some(scene) = snapshot {
         fl.last_present = now;
         let t_c = Instant::now();
-        compose_frame(&scene, now, &mut fl.bufs, &mut fl.frame);
+        let (frame, damage) = fl.bufs.compose(&scene, now);
         let compose = t_c.elapsed();
         if fl.prof {
-            let (convert, scale, blit, memblit) = present_timed(hwnd, shared, &fl.frame);
+            let (convert, scale, blit, memblit) = match damage {
+                Some(damage) => present_timed(hwnd, shared, frame, damage),
+                None => Default::default(),
+            };
             let layers = scene.fore.values().filter(|l| l.visible).count();
             let (cw, ch) = shared.client_size.get();
             crate::prof::frame(
@@ -1138,8 +1238,8 @@ fn tick(hwnd: HWND, shared: &WindowShared) -> Duration {
                     .map(|t| now.saturating_duration_since(t)),
             );
             fl.wakes = 0;
-        } else {
-            present(hwnd, shared, &fl.frame);
+        } else if let Some(damage) = damage {
+            present(hwnd, shared, frame, damage);
         }
         fl.was_animating = animating;
     } else if frame_due_in.is_none() {
@@ -1184,7 +1284,6 @@ pub(crate) fn run_windowed(p: WindowedParams) -> Result<()> {
             user_rx: p.user_rx,
             start: p.start,
             bufs: ComposeBufs::new(p.game_w, p.game_h),
-            frame: Pixmap::new(p.game_w, p.game_h),
             last_drawn_revision: u64::MAX,
             was_animating: false,
             last_present: Instant::now() - FRAME_INTERVAL,
@@ -1949,6 +2048,110 @@ mod tests {
             !posted.load(Ordering::SeqCst),
             "hwnd 0 では投函も旗の更新もしない"
         );
+    }
+
+    /// 32bpp トップダウンの DIB section を選択したメモリ DC（窓は作らない）へ `draw` で描き、画素を読み戻す。
+    fn render_to_memory_dc(cw: u32, ch: u32, draw: impl FnOnce(HDC)) -> Vec<u32> {
+        use windows::Win32::Graphics::Gdi::{CreateDIBSection, GdiFlush};
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: cw as i32,
+                biHeight: -(ch as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: メモリ DC・DIB section はこの塊の中で作って選択を戻してから解放する。`bits` は DIB section が
+        // 生きている間だけ `cw`×`ch` 個の u32 として読み、読む前に `GdiFlush` で描画を確定させる。
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("CreateDIBSection");
+            let old = SelectObject(dc, bmp.into());
+            draw(dc);
+            let _ = GdiFlush();
+            let out = std::slice::from_raw_parts(bits as *const u32, (cw * ch) as usize).to_vec();
+            SelectObject(dc, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(dc);
+            out
+        }
+    }
+
+    /// 前のフレームを全面転送したあと、変わった矩形だけを `blit_dc_rect` で転送した結果は、新しいフレームを
+    /// 全面転送した結果と画素単位で一致する（黒帯つきのビューポート、端に接する矩形・1 画素の矩形を含む）。
+    #[test]
+    fn rect_blit_after_a_full_blit_matches_a_full_blit_of_the_new_frame() {
+        let (fw, fh) = (37u32, 23u32);
+        let (cw, ch) = (fw + 10, fh + 6);
+        let vp = Viewport {
+            x: 5,
+            y: 3,
+            w: fw,
+            h: fh,
+        };
+        let mut seed = 0x6D1u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let a: Vec<u32> = (0..fw * fh).map(|_| next()).collect();
+        for r in [
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            Rect {
+                x: 3,
+                y: 4,
+                w: 10,
+                h: 7,
+            },
+            Rect {
+                x: 30,
+                y: 16,
+                w: 7,
+                h: 7,
+            },
+            Rect {
+                x: 0,
+                y: 22,
+                w: 37,
+                h: 1,
+            },
+            Rect {
+                x: 12,
+                y: 0,
+                w: 1,
+                h: 23,
+            },
+        ] {
+            let mut b = a.clone();
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    b[(y * fw + x) as usize] = next();
+                }
+            }
+            let partial = render_to_memory_dc(cw, ch, |dc| {
+                blit_dc(dc, &a, fw, fh, cw, ch, vp);
+                blit_dc_rect(dc, &b, fw, fh, vp, r);
+            });
+            let full = render_to_memory_dc(cw, ch, |dc| blit_dc(dc, &b, fw, fh, cw, ch, vp));
+            assert_eq!(partial, full, "{r:?}");
+            let shown = full[(vp.y as u32 * cw + vp.x as u32) as usize] & 0x00FF_FFFF;
+            assert_eq!(
+                shown,
+                b[0] & 0x00FF_FFFF,
+                "転送先が全面転送で正しく埋まっている"
+            );
+        }
     }
 
     /// 指摘 12: `blit_dc` は `buf` が `fw`×`fh` に足りなければ描かない（範囲外を読まない）。

@@ -265,13 +265,18 @@ thread_local! {
     static ROW_CACHE: RefCell<(Vec<u32>, Vec<u32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
+/// 出力の `rows` 行（`ys[y_start..]`）を、`xs` の列ぶんだけ計算する。出力行 `r` は
+/// `dst[r * stride + x_off..][..xs.len()]`。
+#[allow(clippy::too_many_arguments)]
 fn scale_rows(
     src: &[u32],
     sw: usize,
     xs: &[AxisTap],
     ys: &[AxisTap],
     y_start: usize,
+    rows: usize,
     dst: &mut [u32],
+    (stride, x_off): (usize, usize),
 ) {
     let dw = xs.len();
     ROW_CACHE.with(|cell| {
@@ -284,7 +289,8 @@ fn scale_rows(
         let mut cached_y0 = usize::MAX;
         let mut cached_y1 = usize::MAX;
 
-        for (r, row) in dst.chunks_exact_mut(dw).enumerate() {
+        for r in 0..rows {
+            let row = &mut dst[r * stride + x_off..][..dw];
             let (y0, y1, wy) = ys[y_start + r];
             let y0 = y0 as usize;
             let y1 = y1 as usize;
@@ -416,7 +422,7 @@ fn worker_loop(id: usize, mut last_epoch: u64, shared: Arc<Shared>) {
                     std::slice::from_raw_parts_mut(job.dst_rest.add(rest_off), rows * job.dw),
                 )
             };
-            scale_rows(src, job.sw, xs, ys, y_start, dst);
+            scale_rows(src, job.sw, xs, ys, y_start, rows, dst, (job.dw, 0));
             DropGuard::dismiss(finish);
             shared.finish_one();
         }
@@ -493,7 +499,7 @@ impl PoolCaller {
         let num_bands = dh.div_ceil(band);
         let active_workers = num_bands - 1;
         if active_workers == 0 {
-            scale_rows(src, sw, xs, ys, 0, &mut dst[..dw * dh]);
+            scale_rows(src, sw, xs, ys, 0, dh, &mut dst[..dw * dh], (dw, 0));
             return;
         }
         // Split band 0 from the remaining bands so caller and workers have disjoint provenance.
@@ -518,7 +524,7 @@ impl PoolCaller {
         }
         self.shared.work_ready.notify_all();
         let _wait = self.shared.wait_for_workers();
-        scale_rows(src, sw, xs, ys, 0, first_band);
+        scale_rows(src, sw, xs, ys, 0, band, first_band, (dw, 0));
     }
 }
 
@@ -546,6 +552,65 @@ pub fn scale_bilinear(
     }
     let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
     guard.scale(src, (sw, sh), dst, (dw, dh), threads);
+}
+
+/// 入力の `[lo, hi)` のどれかを標本に使う出力位置の範囲（標本位置は出力位置について単調）。
+fn dependent_range(taps: &[AxisTap], lo: usize, hi: usize) -> std::ops::Range<usize> {
+    let start = taps.partition_point(|t| (t.1 as usize) < lo);
+    let end = taps.partition_point(|t| (t.0 as usize) < hi);
+    start..end.max(start)
+}
+
+/// `scale_bilinear` の部分更新版。`dst` が `src` の前の内容を `scale_bilinear` した結果を保持しているとき、
+/// `src` のうち `dirty`（x, y, w, h）の内側だけが変わったなら、それに依存する出力画素だけを計算し直す
+/// （各出力画素は自分の標本位置の 4 画素だけから決まるので、結果は全面の `scale_bilinear` と画素単位で一致する）。
+/// 戻り値は書き換えた出力側の矩形 (x, y, w, h)。何も書き換えなければ None。
+#[allow(clippy::too_many_arguments)]
+pub fn scale_bilinear_dirty(
+    src: &[u32],
+    sw: usize,
+    sh: usize,
+    dst: &mut [u32],
+    dw: usize,
+    dh: usize,
+    dirty: (usize, usize, usize, usize),
+) -> Option<(usize, usize, usize, usize)> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh || dst.len() < dw * dh {
+        return None;
+    }
+    let (x, y) = (dirty.0.min(sw), dirty.1.min(sh));
+    let (x_end, y_end) = (
+        x.saturating_add(dirty.2).min(sw),
+        y.saturating_add(dirty.3).min(sh),
+    );
+    if x >= x_end || y >= y_end {
+        return None;
+    }
+    if sw == dw && sh == dh {
+        for row in y..y_end {
+            dst[row * dw + x..row * dw + x_end]
+                .copy_from_slice(&src[row * sw + x..row * sw + x_end]);
+        }
+        return Some((x, y, x_end - x, y_end - y));
+    }
+    let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let (xs, ys) = guard.axis.get(sw, sh, dw, dh);
+    let cols = dependent_range(xs, x, x_end);
+    let rows = dependent_range(ys, y, y_end);
+    if cols.is_empty() || rows.is_empty() {
+        return None;
+    }
+    scale_rows(
+        src,
+        sw,
+        &xs[cols.clone()],
+        ys,
+        rows.start,
+        rows.len(),
+        &mut dst[rows.start * dw..],
+        (dw, cols.start),
+    );
+    Some((cols.start, rows.start, cols.len(), rows.len()))
 }
 
 #[cfg(test)]
@@ -617,6 +682,53 @@ mod tests {
                 for (c, w) in want.iter().enumerate() {
                     let g = ((got >> (8 * c)) & 255) as f64;
                     assert!((g - w).abs() <= 1.5, "({x},{y}) ch{c}: {g} vs {w}");
+                }
+            }
+        }
+    }
+
+    /// 入力の一部を書き換えたあとの `scale_bilinear_dirty` は、書き換え後の入力を全面拡縮した結果と画素単位で
+    /// 一致し、返した出力矩形の外は 1 画素も変えない（拡大・縮小・縦横で倍率の違う比・等倍）。
+    #[test]
+    fn dirty_rescale_matches_a_full_rescale_and_only_touches_its_rect() {
+        let mut seed = 0x5CA1Eu32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        for (sw, sh, dw, dh) in [
+            (40usize, 23usize, 97usize, 51usize),
+            (97, 51, 40, 23),
+            (33, 40, 70, 20),
+            (16, 9, 16, 9),
+            (1, 1, 7, 5),
+        ] {
+            let mut src: Vec<u32> = (0..sw * sh).map(|_| next()).collect();
+            let mut dst = vec![0u32; dw * dh];
+            scale_bilinear(&src, sw, sh, &mut dst, dw, dh, 1);
+            for _ in 0..40 {
+                let x = next() as usize % sw;
+                let y = next() as usize % sh;
+                let w = 1 + next() as usize % (sw - x);
+                let h = 1 + next() as usize % (sh - y);
+                for row in y..y + h {
+                    for p in &mut src[row * sw + x..row * sw + x + w] {
+                        *p = next();
+                    }
+                }
+                let before = dst.clone();
+                let (rx, ry, rw, rh) =
+                    scale_bilinear_dirty(&src, sw, sh, &mut dst, dw, dh, (x, y, w, h)).unwrap();
+                let mut want = vec![0u32; dw * dh];
+                scale_bilinear(&src, sw, sh, &mut want, dw, dh, 1);
+                assert_eq!(dst, want, "{sw}x{sh}->{dw}x{dh} dirty ({x},{y},{w},{h})");
+                for oy in 0..dh {
+                    for ox in 0..dw {
+                        let inside = ox >= rx && ox < rx + rw && oy >= ry && oy < ry + rh;
+                        if !inside {
+                            assert_eq!(dst[oy * dw + ox], before[oy * dw + ox]);
+                        }
+                    }
                 }
             }
         }

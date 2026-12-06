@@ -1,6 +1,6 @@
 //! `run_windowed` 本体。win32.rs と同型のメッセージループ（アニメ中 16ms /
 //! アイドル待ち、InputEvent 送出、settle_finished_tweens・トランジション
-//! swap・quake 適用 (`compose_frame` 内部)・last_frame 再描画）を X11 の上で
+//! swap・quake 適用 (`ComposeBufs::compose` 内部)・last_frame 再描画）を X11 の上で
 //! 再現する。`WakeSink::Channel` をそのまま使うため hwnd 相当の起床先スロットは
 //! 持たない。
 //!
@@ -14,8 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::Select;
-use noiria_core::compose::{ComposeBufs, compose_frame};
-use noiria_core::pixmap::Pixmap;
+use noiria_core::compose::ComposeBufs;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -347,7 +346,6 @@ pub(crate) fn run_windowed(p: WindowedParams) -> Result<()> {
     let reader_handle = thread::spawn(move || proto::reader_loop(reader_stream, x_tx));
 
     let mut bufs = ComposeBufs::new(p.game_w, p.game_h);
-    let mut frame = Pixmap::new(p.game_w, p.game_h);
     let mut last_drawn_revision = u64::MAX;
     // 動き（文字送り・tween 等）が終わった直後の周期でも 1 回描く。終わった周期では animating が false で
     // revision も変わらないので、描かないと最後のグリフ（文字送りの末尾の 」 など）が次の更新まで出ない。
@@ -556,12 +554,18 @@ pub(crate) fn run_windowed(p: WindowedParams) -> Result<()> {
         };
         if let Some(scene) = snapshot {
             last_present = now;
-            compose_frame(&scene, now, &mut bufs, &mut frame);
-            v.last_frame
-                .resize((frame.width as usize) * (frame.height as usize), 0);
-            frame.to_bgrx_u32(&mut v.last_frame);
-            v.frame_gen += 1;
-            v.present(&mut c, &ids, &setup)?;
+            let (frame, damage) = bufs.compose(&scene, now);
+            if let Some(d) = damage {
+                let len = (frame.width as usize) * (frame.height as usize);
+                if v.last_frame.len() == len {
+                    frame.to_bgrx_u32_rect(&mut v.last_frame, d);
+                } else {
+                    v.last_frame.resize(len, 0);
+                    frame.to_bgrx_u32(&mut v.last_frame);
+                }
+                v.frame_gen += 1;
+                v.present(&mut c, &ids, &setup)?;
+            }
             was_animating = animating;
         } else if frame_due_in.is_none() {
             was_animating = animating;

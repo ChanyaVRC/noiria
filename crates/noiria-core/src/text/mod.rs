@@ -231,6 +231,10 @@ const FALLBACK_CHAIN: [&str; 5] = [
 /// せいぜい数十〜百数十グリフなので余裕を持たせる。
 const GLYPH_CACHE_CAPACITY: usize = 1024;
 
+/// フォントあたりのグリフマスク総バイト数の上限（4 MiB）。40px 前後の本文なら 1024 グリフが
+/// 収まり、見出しのような大きな字ばかりでもグリフ数の上限より先にこちらで頭打ちになる。
+const GLYPH_CACHE_MAX_BYTES: usize = 4 << 20;
+
 /// インライン画像キャッシュの総バイト数上限（16 MiB）。
 const IMAGE_CACHE_MAX_BYTES: usize = 16 << 20;
 
@@ -473,7 +477,7 @@ impl TextEngine {
         let id = self.fonts.len() as u32;
         self.fonts.push(LoadedFont {
             font,
-            cache: GlyphCache::new(GLYPH_CACHE_CAPACITY),
+            cache: GlyphCache::with_limits(GLYPH_CACHE_CAPACITY, GLYPH_CACHE_MAX_BYTES),
         });
         self.font_ids.insert(key.clone(), id);
         id
