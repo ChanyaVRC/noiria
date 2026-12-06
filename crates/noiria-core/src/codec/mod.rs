@@ -24,6 +24,7 @@ pub mod mf_video;
 pub mod nimg;
 pub mod ogg;
 pub mod png;
+pub(crate) mod pool;
 pub mod video;
 pub mod vorbis;
 pub mod wav;
