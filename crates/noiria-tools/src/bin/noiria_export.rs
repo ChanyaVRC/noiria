@@ -6,8 +6,10 @@
 //! 共通フラグ（`noiria-pack` と同じ）:
 //!   [--exclude <glob>]... [--no-default-excludes] [--no-project-excludes] [--list] [--list-excluded]
 //!   [--preset lossless|balanced|compact] [--pak-format npk2|npk1]
-//!   [--font-subset safe|jis-l1|off] [--font-extra-chars <文字>]
-//!   [--no-nimg] [--no-webp] [--webp-effort default|high] [--jpeg-quality <1-100>]
+//!   [--near-lossless 0|1|2] [--strip-invisible-rgb]
+//!   [--font-subset used|safe|jis-l1|off] [--font-extra-chars <文字>]
+//!   [--no-nimg] [--no-webp] [--webp-effort default|high]
+//!   [--jpeg-quality <1-100>] [--jpeg-dri auto|off]
 //!   [--no-flac] [--audio-ogg auto|off]
 //!   （共通フラグの値は `--preset=compact` のようにも書ける）
 
@@ -141,6 +143,12 @@ fn main() -> Result<()> {
         "pack: エントリ数 {}, 元サイズ {} バイト, pak サイズ {} バイト",
         report.pack_entry_count, report.pack_total_plain_len, report.pack_total_pak_len
     );
+    if report.dedup_count > 0 {
+        println!(
+            "重複排除: {} 件, 削減 {} バイト",
+            report.dedup_count, report.dedup_bytes_saved
+        );
+    }
     print_pack_listing(
         &report.pack_entries,
         &report.pack_excluded,

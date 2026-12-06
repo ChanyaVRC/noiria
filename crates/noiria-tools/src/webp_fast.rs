@@ -36,18 +36,41 @@ impl Effort {
     }
 }
 
-/// near-lossless（grid ±1）: 可視画素の RGB を 3 の倍数へ丸め（誤差 ≤ 1）、
-/// アルファ 0 の画素は RGB を 0 にする。アルファは変えない。
-pub fn near_lossless_grid(rgba: &mut [u8]) {
+/// 完全透明画素（`α == 0`）の不可視 RGB を 0 にする。1 画素以上書き換えたら `true`。
+pub fn strip_invisible_rgb(rgba: &mut [u8]) -> bool {
+    let mut changed = false;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        if px[3] == 0 && px[..3] != [0, 0, 0] {
+            px[..3].fill(0);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// near-lossless（grid ±`level`）: 可視画素の RGB を `2*level+1` の倍数へ丸め（誤差 ≤ `level`）、
+/// アルファ 0 の画素は RGB を 0 にする。アルファは変えない。`level == 0` は無変更。
+pub fn near_lossless_grid_level(rgba: &mut [u8], level: u8) {
+    if level == 0 {
+        return;
+    }
+    let step = 2 * u16::from(level) + 1;
+    let half = u16::from(level);
     for px in rgba.as_chunks_mut::<4>().0 {
         if px[3] == 0 {
             px[..3].fill(0);
         } else {
             for c in &mut px[..3] {
-                *c = ((*c as u16 + 1) / 3 * 3).min(255) as u8;
+                *c = ((*c as u16 + half) / step * step).min(255) as u8;
             }
         }
     }
+}
+
+/// near-lossless（grid ±1）: 可視画素の RGB を 3 の倍数へ丸め（誤差 ≤ 1）、
+/// アルファ 0 の画素は RGB を 0 にする。アルファは変えない。
+pub fn near_lossless_grid(rgba: &mut [u8]) {
+    near_lossless_grid_level(rgba, 1);
 }
 
 /// straight RGBA8 を VP8L WebP へ符号化する。寸法が VP8L の範囲外（0 または 16384 超）や
@@ -584,5 +607,47 @@ mod tests {
         let mut edge = vec![0u8, 1, 2, 255, 253, 254, 255, 255];
         near_lossless_grid(&mut edge);
         assert_eq!(edge, [0, 0, 3, 255, 252, 255, 255, 255]);
+    }
+
+    #[test]
+    fn grid_level_two_keeps_rgb_within_two_and_alpha_exact() {
+        let mut s = 23u64;
+        let original: Vec<u8> = (0..4096 * 4).map(|_| lcg(&mut s) as u8).collect();
+        let mut q0 = original.clone();
+        near_lossless_grid_level(&mut q0, 0);
+        assert_eq!(q0, original);
+
+        let mut q2 = original.clone();
+        near_lossless_grid_level(&mut q2, 2);
+        for (a, b) in original
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(q2.as_chunks::<4>().0)
+        {
+            assert_eq!(a[3], b[3], "アルファは変えない");
+            if a[3] == 0 {
+                assert_eq!(&b[..3], &[0, 0, 0]);
+            } else {
+                for c in 0..3 {
+                    assert!((a[c] as i32 - b[c] as i32).abs() <= 2);
+                    assert_eq!(b[c] % 5, 0);
+                }
+            }
+        }
+        let mut edge = vec![0u8, 2, 3, 255, 252, 253, 255, 255];
+        near_lossless_grid_level(&mut edge, 2);
+        assert_eq!(edge, [0, 0, 5, 255, 250, 255, 255, 255]);
+    }
+
+    #[test]
+    fn strip_invisible_rgb_only_zeroes_fully_transparent_pixels() {
+        let mut rgba = vec![10, 20, 30, 0, 40, 50, 60, 1, 70, 80, 90, 255, 0, 0, 0, 0];
+        assert!(strip_invisible_rgb(&mut rgba));
+        assert_eq!(
+            rgba,
+            [0, 0, 0, 0, 40, 50, 60, 1, 70, 80, 90, 255, 0, 0, 0, 0]
+        );
+        assert!(!strip_invisible_rgb(&mut rgba));
     }
 }

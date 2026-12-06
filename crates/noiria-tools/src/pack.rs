@@ -1,7 +1,7 @@
 //! ゲームディレクトリを暗号化 pak（既定 NPK2）にまとめる（`noiria-pack` CLI の実体）。
 //! `noiria-export`（バイナリパッチ付き配布ビルド生成）からも同じロジックを使う。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use noiria_core::pak::{self, PackReport, PakFormat};
 
 use crate::font_subset;
+use crate::jpeg_opt;
 use crate::webp_fast::{self, Effort};
 
 /// 既定で pak から外すゴミ（ドットファイル/ドットディレクトリは名前の先頭が `.` で判定）。
@@ -45,8 +46,16 @@ pub struct Compression {
     /// `.png` を WebP ロスレス（高速デコード向けサブセット VP8L）の候補にする（`--no-webp` で false）。
     pub webp: bool,
     pub webp_effort: Effort,
+    /// near-lossless 量子化レベル（`0` = 無効、`1` = grid ±1、`2` = grid ±2）。
+    /// `None` のときはプリセット既定（`Lossless => 0`, `Balanced / Compact => 1`）。
+    pub near_lossless: Option<u8>,
+    /// `Lossless` でも完全透明画素（`α == 0`）の不可視 RGB を 0 にする（`--strip-invisible-rgb`）。
+    /// `Balanced` / `Compact` および `near_lossless >= 1` では常に有効（保護画像を除く）。
+    pub strip_invisible_rgb: bool,
     /// `Compact` の JPEG 品質（1..=100）。
     pub jpeg_quality: u8,
+    /// JPEG エンコード時に DRI + RST0..RST7 リスタートマーカーを挿入する（`--jpeg-dri auto|off`）。
+    pub jpeg_dri: bool,
     /// `.wav` を wav-flac (pak codec=2) へ可逆変換する（`--no-flac` で false）。
     pub flac: bool,
     /// `Balanced` / `Compact` で 1 秒超の `.wav` を OGG Vorbis にする（PATH 上の ffmpeg を使う。
@@ -64,7 +73,10 @@ impl Default for Compression {
             nimg: true,
             webp: true,
             webp_effort: Effort::Default,
+            near_lossless: None,
+            strip_invisible_rgb: false,
             jpeg_quality: 92,
+            jpeg_dri: true,
             flac: true,
             audio_ogg: true,
         }
@@ -82,6 +94,21 @@ impl Compression {
             audio_ogg: false,
             ..Self::default()
         }
+    }
+
+    /// 実効の near-lossless レベル（`0` / `1` / `2`）。
+    pub fn effective_near_lossless(&self) -> u8 {
+        self.near_lossless.unwrap_or(match self.preset {
+            Preset::Lossless => 0,
+            Preset::Balanced | Preset::Compact => 1,
+        })
+    }
+
+    /// 非保護画像に対して完全透明画素の不可視 RGB ゼロ化を行うか。
+    pub fn effective_strip_invisible_rgb(&self) -> bool {
+        self.strip_invisible_rgb
+            || self.preset != Preset::Lossless
+            || self.effective_near_lossless() > 0
     }
 }
 
@@ -138,6 +165,10 @@ pub struct PackOutput {
     pub warnings: Vec<String>,
     /// pak に入れなかったファイルと、その規則（パス順）。除外ディレクトリは配下のファイルを 1 件ずつ列挙する。
     pub excluded: Vec<ExcludedEntry>,
+    /// 重複排除でデータ本体を共有したエントリ数（元の重複先を除く）。
+    pub dedup_count: usize,
+    /// 重複排除で削減した格納バイト数。
+    pub dedup_bytes_saved: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +237,76 @@ pub fn conversion_summary(entries: &[PackedEntry]) -> Vec<String> {
     }
     by.into_iter()
         .map(|(c, (n, saved))| format!("{c} 変換: {n} 件, 削減 {saved} バイト"))
+        .collect()
+}
+
+/// パック結果サマリ用のアセットカテゴリ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AssetCategory {
+    Image,
+    Font,
+    Audio,
+    Other,
+}
+
+impl AssetCategory {
+    pub fn from_path(path: &str) -> Self {
+        match extension(path).as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "nimg" => Self::Image,
+            "ttf" | "ttc" | "otf" => Self::Font,
+            "wav" | "ogg" | "mp3" | "flac" => Self::Audio,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Image => "画像",
+            Self::Font => "フォント",
+            Self::Audio => "音声",
+            Self::Other => "その他",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CategoryStats {
+    pub count: usize,
+    pub plain_len: u64,
+    pub packed_len: u64,
+}
+
+/// エントリ一覧をカテゴリ別（画像 / フォント / 音声 / その他）に集計する（0 件のカテゴリは省く）。
+pub fn category_breakdown(entries: &[PackedEntry]) -> Vec<(AssetCategory, CategoryStats)> {
+    let mut by: BTreeMap<AssetCategory, CategoryStats> = BTreeMap::new();
+    for e in entries {
+        let s = by.entry(AssetCategory::from_path(&e.path)).or_default();
+        s.count += 1;
+        s.plain_len += e.plain_len;
+        s.packed_len += e.packed_len;
+    }
+    by.into_iter().collect()
+}
+
+/// カテゴリ別のサイズ内訳と削減率の整形済み行一覧。
+pub fn category_summary(entries: &[PackedEntry]) -> Vec<String> {
+    category_breakdown(entries)
+        .into_iter()
+        .map(|(cat, s)| {
+            let delta = if s.plain_len > 0 && s.packed_len < s.plain_len {
+                let pct = (1.0 - s.packed_len as f64 / s.plain_len as f64) * 100.0;
+                format!("-{pct:.1}%")
+            } else {
+                "0.0%".to_string()
+            };
+            format!(
+                "  {}: {} 件, {} → {} バイト ({delta})",
+                cat.label(),
+                s.count,
+                s.plain_len,
+                s.packed_len,
+            )
+        })
         .collect()
 }
 
@@ -279,10 +380,11 @@ impl CommonPackCli {
             }
             "--font-subset" => {
                 c.font_subset = match value(i)?.as_str() {
+                    "used" => font_subset::Mode::Used,
                     "safe" => font_subset::Mode::Safe,
                     "jis-l1" => font_subset::Mode::JisL1,
                     "off" => font_subset::Mode::Off,
-                    v => return Err(bad(v, "safe / jis-l1 / off")),
+                    v => return Err(bad(v, "used / safe / jis-l1 / off")),
                 }
             }
             "--font-extra-chars" => c.font_extra_chars.push_str(&value(i)?),
@@ -293,6 +395,15 @@ impl CommonPackCli {
                     v => return Err(bad(v, "default / high")),
                 }
             }
+            "--near-lossless" => {
+                let v = value(i)?;
+                c.near_lossless = Some(match v.as_str() {
+                    "0" => 0,
+                    "1" => 1,
+                    "2" => 2,
+                    _ => return Err(bad(&v, "0 / 1 / 2")),
+                });
+            }
             "--jpeg-quality" => {
                 let v = value(i)?;
                 c.jpeg_quality = v
@@ -300,6 +411,13 @@ impl CommonPackCli {
                     .ok()
                     .filter(|q| (1..=100).contains(q))
                     .ok_or_else(|| bad(&v, "1〜100 の整数"))?;
+            }
+            "--jpeg-dri" => {
+                c.jpeg_dri = match value(i)?.as_str() {
+                    "auto" => true,
+                    "off" => false,
+                    v => return Err(bad(v, "auto / off")),
+                }
             }
             "--audio-ogg" => {
                 c.audio_ogg = match value(i)?.as_str() {
@@ -316,6 +434,7 @@ impl CommonPackCli {
             "--no-nimg" => c.nimg = false,
             "--no-webp" => c.webp = false,
             "--no-flac" => c.flac = false,
+            "--strip-invisible-rgb" => c.strip_invisible_rgb = true,
             _ => return Ok(false),
         }
         Ok(true)
@@ -332,13 +451,20 @@ impl CommonPackCli {
     }
 }
 
-/// `--list` / `--list-excluded`、変換の要約と除外件数要約の共通出力。
+/// `--list` / `--list-excluded`、カテゴリ内訳・変換の要約と除外件数要約の共通出力。
 pub fn print_pack_listing(
     entries: &[PackedEntry],
     excluded: &[ExcludedEntry],
     list: bool,
     list_excluded: bool,
 ) {
+    let cats = category_summary(entries);
+    if !cats.is_empty() {
+        println!("カテゴリ別内訳:");
+        for line in cats {
+            println!("{line}");
+        }
+    }
     for line in conversion_summary(entries) {
         println!("{line}");
     }
@@ -463,12 +589,18 @@ fn pack_with_encoders(
         }
     }
 
-    let (pak_bytes, mut report) =
-        pak::build_with_special_codec(entries, key, opts.compression.format, |path, _| {
-            flac_blobs
-                .remove(path)
-                .map(|blob| (pak::CODEC_WAV_FLAC, blob))
-        });
+    let (pak_bytes, mut report, dedup_count, dedup_bytes_saved) = if has_exact_duplicates(&entries)
+    {
+        build_dedup_pak(entries, &mut flac_blobs, key, opts.compression.format)
+    } else {
+        let (pak_bytes, report) =
+            pak::build_with_special_codec(entries, key, opts.compression.format, |path, _| {
+                flac_blobs
+                    .remove(path)
+                    .map(|blob| (pak::CODEC_WAV_FLAC, blob))
+            });
+        (pak_bytes, report, 0, 0)
+    };
     report.webp_converted_count = webp_converted_count;
     report.webp_bytes_saved = webp_bytes_saved;
     // build はファイルを差し替えた後のバイト列しか見ないので、元サイズはディスク上の合計に戻す。
@@ -479,7 +611,201 @@ fn pack_with_encoders(
         entries: infos,
         warnings,
         excluded,
+        dedup_count,
+        dedup_bytes_saved,
     })
+}
+
+fn has_exact_duplicates(entries: &[(String, Vec<u8>)]) -> bool {
+    let mut seen: HashMap<&[u8], ()> = HashMap::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        if seen.insert(bytes.as_slice(), ()).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// NPK1/NPK2 仕様の範囲内で完全同一データ（同じ codec・格納バイト列・元長・CRC32）のエントリを
+/// インデックス共有するビルダー。同一平文に対して同じ `(offset, stored_len, entry_id)` を参照する
+/// ため、既存の `noiria_core::pak::Pak`（`read` / `entry_reader`）と完全互換で、
+/// 異なる平文間での nonce 再利用も起きない。
+fn build_dedup_pak(
+    entries: Vec<(String, Vec<u8>)>,
+    flac_blobs: &mut BTreeMap<String, Vec<u8>>,
+    key: &[u8; 32],
+    format: PakFormat,
+) -> (Vec<u8>, PackReport, usize, u64) {
+    const HEADER_LEN: usize = 48;
+    const INDEX_ENTRY_ID: u64 = u64::MAX;
+
+    let (magic, version): (&[u8; 4], u16) = match format {
+        PakFormat::Npk1 => (b"NPK1", 1),
+        PakFormat::Npk2 => (b"NPK2", 2),
+    };
+    let apply_keystream = |entry_id: u64, data: &mut [u8]| {
+        let mut nonce = [0u8; 12];
+        nonce[0..4].copy_from_slice(magic);
+        nonce[4..12].copy_from_slice(&entry_id.to_le_bytes());
+        match format {
+            PakFormat::Npk1 => noiria_core::crypto::apply_keystream(key, &nonce, 0, data),
+            PakFormat::Npk2 => noiria_core::crypto::aes::apply_keystream(key, &nonce, 0, data),
+        }
+    };
+
+    let mut out = vec![0u8; HEADER_LEN];
+    struct EntryMeta {
+        path: String,
+        offset: u64,
+        stored_len: u64,
+        plain_len: u64,
+        codec: u8,
+        crc32: u32,
+        entry_id: u64,
+    }
+    #[derive(Hash, PartialEq, Eq)]
+    struct DedupKey {
+        codec: u8,
+        plain_len: u64,
+        crc32: u32,
+        stored_bytes: Vec<u8>,
+    }
+    struct StoredSpan {
+        offset: u64,
+        stored_len: u64,
+        entry_id: u64,
+    }
+    let mut index_entries: Vec<EntryMeta> = Vec::with_capacity(entries.len());
+    let mut dedup_map: HashMap<DedupKey, StoredSpan> = HashMap::new();
+    let mut codec_stored_count = 0usize;
+    let mut codec_deflate_count = 0usize;
+    let mut codec_wav_flac_count = 0usize;
+    let mut flac_bytes_saved = 0u64;
+    let mut total_plain_len = 0u64;
+    let mut dedup_count = 0usize;
+    let mut dedup_bytes_saved = 0u64;
+
+    for (raw_id, (path, plain)) in entries.into_iter().enumerate() {
+        let entry_id = raw_id as u64;
+        let plain_len = plain.len() as u64;
+        total_plain_len += plain_len;
+        let crc = noiria_core::crc32::crc32(&plain);
+        let (codec, stored_bytes) = if let Some(blob) = flac_blobs.remove(&path) {
+            (pak::CODEC_WAV_FLAC, blob)
+        } else if pak::is_precompressed_ext(&path) {
+            (pak::CODEC_STORED, plain)
+        } else {
+            let compressed = noiria_core::codec::deflate::deflate_compress(&plain);
+            if compressed.len() < plain.len() {
+                (pak::CODEC_DEFLATE, compressed)
+            } else {
+                (pak::CODEC_STORED, plain)
+            }
+        };
+        match codec {
+            pak::CODEC_STORED => codec_stored_count += 1,
+            pak::CODEC_DEFLATE => codec_deflate_count += 1,
+            pak::CODEC_WAV_FLAC => {
+                codec_wav_flac_count += 1;
+                flac_bytes_saved += plain_len.saturating_sub(stored_bytes.len() as u64);
+            }
+            _ => unreachable!(),
+        }
+
+        let dedup_key = DedupKey {
+            codec,
+            plain_len,
+            crc32: crc,
+            stored_bytes,
+        };
+        if let Some(span) = dedup_map.get(&dedup_key) {
+            dedup_count += 1;
+            dedup_bytes_saved += span.stored_len;
+            index_entries.push(EntryMeta {
+                path,
+                offset: span.offset,
+                stored_len: span.stored_len,
+                plain_len,
+                codec,
+                crc32: crc,
+                entry_id: span.entry_id,
+            });
+        } else {
+            let mut cipher = dedup_key.stored_bytes.clone();
+            apply_keystream(entry_id, &mut cipher);
+            let offset = out.len() as u64;
+            let stored_len = cipher.len() as u64;
+            out.extend_from_slice(&cipher);
+            dedup_map.insert(
+                dedup_key,
+                StoredSpan {
+                    offset,
+                    stored_len,
+                    entry_id,
+                },
+            );
+            index_entries.push(EntryMeta {
+                path,
+                offset,
+                stored_len,
+                plain_len,
+                codec,
+                crc32: crc,
+                entry_id,
+            });
+        }
+    }
+
+    let mut index_plain = Vec::new();
+    index_plain.extend_from_slice(&(index_entries.len() as u32).to_le_bytes());
+    for e in &index_entries {
+        let pb = e.path.as_bytes();
+        index_plain.extend_from_slice(&(pb.len() as u16).to_le_bytes());
+        index_plain.extend_from_slice(pb);
+        index_plain.extend_from_slice(&e.offset.to_le_bytes());
+        index_plain.extend_from_slice(&e.stored_len.to_le_bytes());
+        index_plain.extend_from_slice(&e.plain_len.to_le_bytes());
+        index_plain.push(e.codec);
+        index_plain.extend_from_slice(&e.crc32.to_le_bytes());
+        index_plain.extend_from_slice(&e.entry_id.to_le_bytes());
+    }
+    let index_plain_len = index_plain.len() as u64;
+    let index_crc32 = noiria_core::crc32::crc32(&index_plain);
+    let mut index_cipher = noiria_core::codec::deflate::deflate_compress(&index_plain);
+    apply_keystream(INDEX_ENTRY_ID, &mut index_cipher);
+    let index_ofs = out.len() as u64;
+    let index_len = index_cipher.len() as u64;
+    out.extend_from_slice(&index_cipher);
+
+    let mut key_check = [0u8; 8];
+    match format {
+        PakFormat::Npk1 => noiria_core::crypto::apply_keystream(key, &[0u8; 12], 0, &mut key_check),
+        PakFormat::Npk2 => {
+            noiria_core::crypto::aes::apply_keystream(key, &[0u8; 12], 0, &mut key_check)
+        }
+    }
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0..4].copy_from_slice(magic);
+    hdr[4..6].copy_from_slice(&version.to_le_bytes());
+    hdr[8..16].copy_from_slice(&key_check);
+    hdr[16..24].copy_from_slice(&index_ofs.to_le_bytes());
+    hdr[24..32].copy_from_slice(&index_len.to_le_bytes());
+    hdr[32..40].copy_from_slice(&index_plain_len.to_le_bytes());
+    hdr[40..44].copy_from_slice(&index_crc32.to_le_bytes());
+    out[..HEADER_LEN].copy_from_slice(&hdr);
+
+    let report = PackReport {
+        entry_count: index_entries.len(),
+        codec_stored_count,
+        codec_deflate_count,
+        total_plain_len,
+        total_pak_len: out.len() as u64,
+        webp_converted_count: 0,
+        webp_bytes_saved: 0,
+        flac_converted_count: codec_wav_flac_count,
+        flac_bytes_saved,
+    };
+    (out, report, dedup_count, dedup_bytes_saved)
 }
 
 /// 1 エントリの変換結果。
@@ -582,21 +908,49 @@ fn is_protected_image(path: &str) -> bool {
 /// （元の PNG より小さくなければ変換しない）。
 fn convert_png(path: &str, png: &[u8], c: &Compression, enc: &Encoders) -> Converted {
     let mut out = Converted::default();
-    let lossy = c.preset != Preset::Lossless && !is_protected_image(path);
-    if !(c.nimg || c.webp || (c.preset == Preset::Compact && lossy)) {
+    let protected = is_protected_image(path);
+    let grid_level = if protected {
+        0
+    } else {
+        c.effective_near_lossless()
+    };
+    let strip_rgb = !protected && c.effective_strip_invisible_rgb();
+    let try_jpeg = c.preset == Preset::Compact && !protected;
+    if !(c.nimg || c.webp || try_jpeg) {
         return out;
     }
     let Ok(img) = noiria_core::codec::png::decode(png) else {
         return out;
     };
     let (w, h) = (img.width, img.height);
-    let mut grid = None;
-    if lossy {
+    let mut preprocessed = None;
+    let mut stripped_only = false;
+    if grid_level > 0 {
         let mut q = img.rgba.clone();
-        webp_fast::near_lossless_grid(&mut q);
-        grid = Some(q);
+        webp_fast::near_lossless_grid_level(&mut q, grid_level);
+        preprocessed = Some(q);
+    } else if strip_rgb {
+        let mut q = img.rgba.clone();
+        if webp_fast::strip_invisible_rgb(&mut q) {
+            preprocessed = Some(q);
+            stripped_only = true;
+        }
     }
-    let pixels = grid.as_deref().unwrap_or(&img.rgba);
+    let pixels = preprocessed.as_deref().unwrap_or(&img.rgba);
+    let nimg_label = match (grid_level, stripped_only) {
+        (0, false) => "nimg",
+        (0, true) => "nimg (strip-rgb)",
+        (1, _) => "nimg (grid±1)",
+        (2, _) => "nimg (grid±2)",
+        _ => "nimg (grid)",
+    };
+    let webp_label = match (grid_level, stripped_only) {
+        (0, false) => "webp",
+        (0, true) => "webp (strip-rgb)",
+        (1, _) => "webp (grid±1)",
+        (2, _) => "webp (grid±2)",
+        _ => "webp (grid)",
+    };
     let mut best: Option<(Vec<u8>, &'static str)> = None;
     let mut offer = |bytes: Vec<u8>, label: &'static str| {
         if bytes.len() < best.as_ref().map_or(png.len(), |b| b.0.len()) {
@@ -609,7 +963,7 @@ fn convert_png(path: &str, png: &[u8], c: &Compression, enc: &Encoders) -> Conve
     if c.nimg {
         match noiria_core::codec::nimg::encode(w, h, pixels, 4) {
             Ok(b) if decodes_exactly(noiria_core::codec::nimg::decode_rgba(&b)) => {
-                offer(b, if lossy { "nimg (grid±1)" } else { "nimg" })
+                offer(b, nimg_label)
             }
             Ok(_) => out
                 .warnings
@@ -621,16 +975,15 @@ fn convert_png(path: &str, png: &[u8], c: &Compression, enc: &Encoders) -> Conve
         && let Some(b) = (enc.webp)(w, h, pixels, c.webp_effort)
     {
         if decodes_exactly(noiria_core::codec::webp::decode_rgba(&b)) {
-            offer(b, if lossy { "webp (grid±1)" } else { "webp" });
+            offer(b, webp_label);
         } else {
             out.warnings
                 .push("WebP をデコードし直すと画素が一致しないため使いません".into());
         }
     }
-    if c.preset == Preset::Compact
-        && lossy
+    if try_jpeg
         && img.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
-        && let Some(b) = encode_jpeg(w, h, &img.rgba, c.jpeg_quality)
+        && let Some(b) = encode_jpeg(w, h, &img.rgba, c.jpeg_quality, c.jpeg_dri)
     {
         if noiria_core::codec::jpeg::decode(&b).is_ok_and(|j| (j.width, j.height) == (w, h)) {
             offer(b, "jpeg");
@@ -643,19 +996,24 @@ fn convert_png(path: &str, png: &[u8], c: &Compression, enc: &Encoders) -> Conve
     out
 }
 
-/// 4:4:4（クロマ間引きなし）のベースライン JPEG。
-fn encode_jpeg(w: u32, h: u32, rgba: &[u8], quality: u8) -> Option<Vec<u8>> {
+/// 4:4:4（クロマ間引きなし）のベースライン JPEG（2-pass 最適ハフマン符号 + 任意で DRI/RST）。
+fn encode_jpeg(w: u32, h: u32, rgba: &[u8], quality: u8, dri: bool) -> Option<Vec<u8>> {
     let rgb: Vec<u8> = rgba
         .as_chunks::<4>()
         .0
         .iter()
         .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+    let mut raw = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw, quality)
         .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
         .ok()?;
-    Some(out)
+    let target_strips = if dri {
+        jpeg_opt::DEFAULT_RESTART_STRIPS
+    } else {
+        0
+    };
+    Some(jpeg_opt::optimize(&raw, target_strips).unwrap_or(raw))
 }
 
 /// WAV を OGG Vorbis（非可逆、1 秒超・Balanced/Compact のみ）と wav-flac（可逆）の候補へ
@@ -1700,12 +2058,15 @@ mod tests {
             "--preset=compact",
             "--pak-format",
             "npk1",
-            "--font-subset=jis-l1",
+            "--near-lossless=2",
+            "--strip-invisible-rgb",
+            "--font-subset=used",
             "--font-extra-chars",
             "♪",
             "--webp-effort=high",
             "--jpeg-quality",
             "80",
+            "--jpeg-dri=off",
             "--audio-ogg=off",
             "--no-nimg",
             "--no-webp",
@@ -1716,10 +2077,14 @@ mod tests {
         let c = &cli.compression;
         assert_eq!(c.preset, Preset::Compact);
         assert_eq!(c.format, PakFormat::Npk1);
-        assert_eq!(c.font_subset, font_subset::Mode::JisL1);
+        assert_eq!(c.near_lossless, Some(2));
+        assert_eq!(c.effective_near_lossless(), 2);
+        assert!(c.strip_invisible_rgb);
+        assert_eq!(c.font_subset, font_subset::Mode::Used);
         assert_eq!(c.font_extra_chars, "♪");
         assert_eq!(c.webp_effort, Effort::High);
         assert_eq!(c.jpeg_quality, 80);
+        assert!(!c.jpeg_dri);
         assert!(!c.audio_ogg && !c.nimg && !c.webp && !c.flac);
         assert_eq!(cli.game.as_deref(), Some(Path::new("g")));
 
@@ -1733,14 +2098,22 @@ mod tests {
                 92
             )
         );
-        assert!(d.nimg && d.webp && d.flac && d.audio_ogg);
+        assert!(d.nimg && d.webp && d.flac && d.audio_ogg && d.jpeg_dri);
+        assert_eq!(d.near_lossless, None);
+        assert_eq!(d.effective_near_lossless(), 0);
+        assert!(!d.strip_invisible_rgb && !d.effective_strip_invisible_rgb());
 
         for bad in [
             &["--preset", "max"][..],
+            &["--near-lossless", "3"],
+            &["--near-lossless=abc"],
+            &["--font-subset=minimal"],
             &["--jpeg-quality=0"],
             &["--jpeg-quality", "101"],
+            &["--jpeg-dri=on"],
             &["--pak-format"],
             &["--no-webp=1"],
+            &["--strip-invisible-rgb=1"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
@@ -1888,5 +2261,174 @@ mod tests {
         let cfg: noiria_core::assets::GameConfig =
             serde_json::from_str(&game_json_with_pack(r#"{"exclude":["autotest/**"]}"#)).unwrap();
         assert_eq!(cfg.main, "main.ts");
+    }
+
+    #[test]
+    fn near_lossless_level_two_and_strip_invisible_rgb_work_and_protect_rules() {
+        let root = TestRoot::new("pack_nl2_strip");
+        write(&root, "game.json", br#"{"title":"t","id":"t"}"#);
+        let (w, h) = (96u32, 64u32);
+        let mut sprite = photo_rgba(w, h, 255);
+        // 半分の画素を α=0・非ゼロ RGB ゴミにする。
+        for (i, px) in sprite.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                px[3] = 0;
+            }
+        }
+        let png = noiria_core::codec::png::encode(w, h, &sprite);
+        write(&root, "fg/sprite.png", &png);
+        write(&root, "rule/wipe.png", &png);
+        let key = noiria_core::pak::dev_key();
+
+        // lossless 既定では α=0 の RGB も含めて完全再現。
+        let out_ll = pack_dir_with(root.path(), &key, &preset(Preset::Lossless)).unwrap();
+        assert_eq!(load(&out_ll.pak, "fg/sprite.png").2, sprite);
+
+        // lossless + --strip-invisible-rgb: α=0 のみ RGB=0、可視画素は完全一致、rule/ は無変更。
+        let mut strip_opts = preset(Preset::Lossless);
+        strip_opts.compression.strip_invisible_rgb = true;
+        let out_strip = pack_dir_with(root.path(), &key, &strip_opts).unwrap();
+        assert!(
+            matches!(
+                conversion(&out_strip, "fg/sprite.png"),
+                Some("nimg (strip-rgb)" | "webp (strip-rgb)")
+            ),
+            "{:?}",
+            conversion(&out_strip, "fg/sprite.png")
+        );
+        let back_strip = load(&out_strip.pak, "fg/sprite.png").2;
+        for (orig, dec) in sprite
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(back_strip.as_chunks::<4>().0)
+        {
+            assert_eq!(orig[3], dec[3]);
+            if orig[3] == 0 {
+                assert_eq!(&dec[..3], &[0, 0, 0]);
+            } else {
+                assert_eq!(&orig[..3], &dec[..3]);
+            }
+        }
+        assert_eq!(load(&out_strip.pak, "rule/wipe.png").2, sprite);
+
+        // balanced + --near-lossless 2: grid±2（最大誤差 2・α 誤差 0）、rule/ は無変更。
+        let mut nl2_opts = preset(Preset::Balanced);
+        nl2_opts.compression.near_lossless = Some(2);
+        let out_nl2 = pack_dir_with(root.path(), &key, &nl2_opts).unwrap();
+        assert!(
+            matches!(
+                conversion(&out_nl2, "fg/sprite.png"),
+                Some("nimg (grid±2)" | "webp (grid±2)")
+            ),
+            "{:?}",
+            conversion(&out_nl2, "fg/sprite.png")
+        );
+        let back_nl2 = load(&out_nl2.pak, "fg/sprite.png").2;
+        for (orig, dec) in sprite
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(back_nl2.as_chunks::<4>().0)
+        {
+            assert_eq!(orig[3], dec[3]);
+            if orig[3] == 0 {
+                assert_eq!(&dec[..3], &[0, 0, 0]);
+            } else {
+                for c in 0..3 {
+                    assert!(orig[c].abs_diff(dec[c]) <= 2);
+                }
+            }
+        }
+        assert_eq!(load(&out_nl2.pak, "rule/wipe.png").2, sprite);
+    }
+
+    #[test]
+    fn exact_duplicate_entries_are_deduplicated_for_both_npk2_and_npk1() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let root = TestRoot::new("pack_dedup");
+        write(&root, "game.json", br#"{"title":"t","id":"t"}"#);
+        let png = compressible_png(128, 128);
+        write(&root, "bg/a.png", &png);
+        write(&root, "bg/b.png", &png);
+        write(&root, "bg/c.png", &png);
+        let script = "同じシナリオ本文\n".repeat(400);
+        write(&root, "scenario/x.ks", script.as_bytes());
+        write(&root, "scenario/y.ks", script.as_bytes());
+        let wav = compressible_wav();
+        write(&root, "bgm/a.wav", &wav);
+        write(&root, "bgm/b.wav", &wav);
+
+        let key = [42u8; 32];
+        for format in [PakFormat::Npk2, PakFormat::Npk1] {
+            let mut opts = preset(Preset::Lossless);
+            opts.compression.format = format;
+            let out = pack_dir_with(root.path(), &key, &opts).unwrap();
+            assert_eq!(out.dedup_count, 4, "{format:?}: 重複 4 件を排除するはず");
+            assert!(out.dedup_bytes_saved > 0);
+            assert_eq!(out.report.entry_count, 8);
+
+            let pak = noiria_core::pak::Pak::open(out.pak.clone(), &key).unwrap();
+            assert_eq!(pak.format(), format);
+            let pa = pak.read("bg/a.png").unwrap();
+            assert_eq!(pak.read("bg/b.png").unwrap(), pa);
+            assert_eq!(pak.read("bg/c.png").unwrap(), pa);
+            assert_eq!(pak.read("scenario/x.ks").unwrap(), script.as_bytes());
+            assert_eq!(pak.read("scenario/y.ks").unwrap(), script.as_bytes());
+            assert_eq!(pak.read("bgm/a.wav").unwrap(), wav);
+            assert_eq!(pak.read("bgm/b.wav").unwrap(), wav);
+            assert_eq!(
+                pak.codec_of("bgm/b.wav"),
+                Some(noiria_core::pak::CODEC_WAV_FLAC)
+            );
+
+            // CODEC_STORED の重複エントリで PakEntryReader のシーク読込も独立に動くこと。
+            let mut ra = pak.entry_reader("bg/a.png").unwrap();
+            let mut rb = pak.entry_reader("bg/b.png").unwrap();
+            ra.seek(SeekFrom::Start(17)).unwrap();
+            rb.seek(SeekFrom::Start(17)).unwrap();
+            let (mut ba, mut bb) = (vec![0u8; 64], vec![0u8; 64]);
+            ra.read_exact(&mut ba).unwrap();
+            rb.read_exact(&mut bb).unwrap();
+            assert_eq!(ba, &pa[17..81]);
+            assert_eq!(bb, &pa[17..81]);
+        }
+    }
+
+    #[test]
+    fn category_summary_groups_images_fonts_audio_and_other() {
+        let entries = vec![
+            PackedEntry {
+                path: "bg/a.png".into(),
+                plain_len: 1000,
+                packed_len: 400,
+                conversion: Some("nimg"),
+            },
+            PackedEntry {
+                path: "fonts/main.ttf".into(),
+                plain_len: 2000,
+                packed_len: 200,
+                conversion: Some("font-subset"),
+            },
+            PackedEntry {
+                path: "bgm/a.wav".into(),
+                plain_len: 4000,
+                packed_len: 1000,
+                conversion: Some("ogg"),
+            },
+            PackedEntry {
+                path: "game.json".into(),
+                plain_len: 100,
+                packed_len: 100,
+                conversion: None,
+            },
+        ];
+        let lines = category_summary(&entries);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("画像: 1 件") && lines[0].contains("-60.0%"));
+        assert!(lines[1].contains("フォント: 1 件") && lines[1].contains("-90.0%"));
+        assert!(lines[2].contains("音声: 1 件") && lines[2].contains("-75.0%"));
+        assert!(lines[3].contains("その他: 1 件") && lines[3].contains("(0.0%)"));
     }
 }

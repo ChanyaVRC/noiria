@@ -107,6 +107,9 @@ pub struct ExportReport {
     pub pack_warnings: Vec<String>,
     /// pak に入れなかったファイルと除外元（`--list-excluded` / 除外件数の表示用）。
     pub pack_excluded: Vec<ExcludedEntry>,
+    /// 重複排除でデータ本体を共有したエントリ数と削減バイト数。
+    pub dedup_count: usize,
+    pub dedup_bytes_saved: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,6 +491,8 @@ pub fn run_export_with_writer(
         pack_entries: packed.entries.clone(),
         pack_warnings: packed.warnings.clone(),
         pack_excluded: packed.excluded.clone(),
+        dedup_count: packed.dedup_count,
+        dedup_bytes_saved: packed.dedup_bytes_saved,
     })
 }
 
