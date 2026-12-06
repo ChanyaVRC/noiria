@@ -337,10 +337,11 @@ pub(crate) fn load_scaled_cached(
     checked_dims(w, h)?;
     let pixmap = if let Some(full) = existing_full {
         if full.width == w && full.height == h {
-            full
-        } else {
-            Arc::new(full.resize_area(w, h))
+            // `images` 側の `Arc` を `scaled` にも入れると、両キャッシュが互いを `in_use()` と見なして
+            // どちらも追い出せなくなる（予算も二重計上になる）ため、そのまま返す。
+            return Ok(full);
         }
+        Arc::new(full.resize_area(w, h))
     } else {
         let decoded = load_image_checked(game_dir, path)?;
         let resized = if decoded.width == w && decoded.height == h {
@@ -754,5 +755,54 @@ mod tests {
         };
         assert_eq!(caps(&half).map(|b| b * 2), caps(&d));
         assert_eq!(caps(&d).iter().sum::<usize>(), DEFAULT_CACHE_BUDGET);
+    }
+
+    #[test]
+    fn load_scaled_at_native_size_does_not_pin_across_images_and_scaled_caches() {
+        let (game_dir, dir) = prefetch_game("native-scaled-evict", 4);
+        let one = 8 * 8 * 4;
+        let mut ui = UiCaches::new();
+        ui.images = PixmapLru::new(2 * one);
+        ui.scaled = PixmapLru::new(one);
+        let cache = Mutex::new(ui);
+
+        let full = load_image_cached(&cache, &game_dir, "img/0.png").unwrap();
+        let same = load_scaled_cached(&cache, &game_dir, "img/0.png", 8, 8).unwrap();
+        assert!(Arc::ptr_eq(&full, &same));
+        assert_eq!(cache.lock_unpoisoned().scaled.len(), 0);
+        drop(same);
+        drop(full);
+
+        // 外部参照がすべて落ちたので、上限を超える新規挿入で `img/0.png` は追い出される。
+        load_image_cached(&cache, &game_dir, "img/1.png").unwrap();
+        load_image_cached(&cache, &game_dir, "img/2.png").unwrap();
+        {
+            let mut guard = cache.lock_unpoisoned();
+            assert_eq!(guard.images.len(), 2);
+            assert_eq!(guard.images.bytes(), 2 * one);
+            assert!(guard.images.get("img/0.png").is_none());
+            assert_eq!(guard.scaled.bytes(), 0);
+        }
+
+        // `images` に無い画像をネイティブ寸法で `load_scaled_cached` した場合も、`scaled` だけに
+        // 入り外部参照を落とせば追い出される。
+        load_scaled_cached(&cache, &game_dir, "img/3.png", 8, 8).unwrap();
+        load_scaled_cached(&cache, &game_dir, "img/3.png", 4, 4).unwrap();
+        {
+            let mut guard = cache.lock_unpoisoned();
+            assert!(guard.images.get("img/3.png").is_none());
+            assert!(
+                guard
+                    .scaled
+                    .get(&SizedPathKey {
+                        path: "img/3.png".into(),
+                        w: 8,
+                        h: 8,
+                    })
+                    .is_none()
+            );
+            assert_eq!(guard.scaled.len(), 1);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
