@@ -190,8 +190,7 @@ pub fn decode(data: &[u8]) -> Result<DecodedPng> {
     let mut cur_row = vec![0u8; stride];
     for y in 0..h {
         let src = &raw[y * (stride + 1)..(y + 1) * (stride + 1)];
-        cur_row.copy_from_slice(&src[1..]);
-        unfilter_row_in_place(src[0], &mut cur_row, 0, &prev_row, channels, stride)?;
+        unfilter_row_to(src[0], &src[1..], &mut cur_row, &prev_row, channels)?;
         let dst_pixels = &mut out.as_chunks_mut::<4>().0[y * w..(y + 1) * w];
         match ihdr.color_type {
             0 => {
@@ -259,7 +258,72 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+/// `buf[shift..shift + stride]` のフィルタ済み 1 行を `buf[..stride]` へ解除する（`shift >= 1`、
+/// 出力は入力より前方なので in-place で足りる）。`prev` は 1 つ上の解除済み行。
 fn unfilter_row_in_place(
+    filter: u8,
+    buf: &mut [u8],
+    shift: usize,
+    prev: &[u8],
+    channels: usize,
+    stride: usize,
+) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    if channels == 4 && filter <= 4 && stride >= 4 && shift >= 1 {
+        let buf = &mut buf[..shift + stride];
+        let prev = &prev[..stride];
+        let base = buf.as_mut_ptr();
+        // SAFETY: `base[..shift + stride]` と `prev[..stride]` は上で範囲確認済みで互いに重ならない。
+        // 出力画素 i は入力画素 i（`shift >= 1` ぶん後方）を読み終えてから書くので、入力の未読部分は壊れない。
+        unsafe { sse2::unfilter::<4>(filter, base.add(shift), base, prev.as_ptr(), stride) };
+        return Ok(());
+    }
+    unfilter_row_scalar(filter, buf, shift, prev, channels, stride)
+}
+
+/// フィルタ済みの 1 行 `src` を別バッファ `dst` へ解除する（`src`/`dst`/`prev` は同じ長さで重ならない）。
+fn unfilter_row_to(
+    filter: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    prev: &[u8],
+    channels: usize,
+) -> Result<()> {
+    let stride = src.len();
+    #[cfg(target_arch = "x86_64")]
+    if (channels == 3 || channels == 4)
+        && filter <= 4
+        && stride >= channels
+        && dst.len() == stride
+        && prev.len() == stride
+    {
+        // SAFETY: 3 本とも `stride` バイトの別々のスライス（重ならない）。
+        unsafe {
+            if channels == 3 {
+                sse2::unfilter::<3>(
+                    filter,
+                    src.as_ptr(),
+                    dst.as_mut_ptr(),
+                    prev.as_ptr(),
+                    stride,
+                )
+            } else {
+                sse2::unfilter::<4>(
+                    filter,
+                    src.as_ptr(),
+                    dst.as_mut_ptr(),
+                    prev.as_ptr(),
+                    stride,
+                )
+            }
+        };
+        return Ok(());
+    }
+    dst.copy_from_slice(src);
+    unfilter_row_scalar(filter, dst, 0, prev, channels, stride)
+}
+
+fn unfilter_row_scalar(
     filter: u8,
     buf: &mut [u8],
     shift: usize,
@@ -312,6 +376,176 @@ fn unfilter_row_in_place(
         f => bail!("非対応のフィルタタイプ: {f}"),
     }
     Ok(())
+}
+
+/// 3/4 バイト/画素の行を SSE2（x86_64 標準）で 1 画素ずつ解除する。
+/// 各バイトレーンは独立なため、画素を 4 バイトレーンのベクトルに載せて Paeth/Average を分岐なしで解く。
+#[cfg(target_arch = "x86_64")]
+mod sse2 {
+    use core::arch::x86_64::*;
+
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    fn abs16(v: __m128i) -> __m128i {
+        _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v))
+    }
+
+    /// 1 画素ぶん（BPP バイト）をロードする。BPP = 3 のときは 4 バイト目に隣接画素の先頭バイトが
+    /// 入るが、レーンが独立なので結果には影響せず、書き戻し側でも捨てる（または次画素が上書きする）。
+    ///
+    /// # Safety
+    /// `p` から 4 バイト読めること。
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    unsafe fn load_px(p: *const u8) -> __m128i {
+        // SAFETY: 呼び出し側の契約。
+        _mm_cvtsi32_si128(unsafe { p.cast::<i32>().read_unaligned() })
+    }
+
+    /// # Safety
+    /// `p` へ 4 バイト書けること。
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    unsafe fn store_px(p: *mut u8, v: __m128i) {
+        // SAFETY: 呼び出し側の契約。
+        unsafe { p.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(v)) };
+    }
+
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    fn avg_floor(a: __m128i, b: __m128i) -> __m128i {
+        // pavgb は切り上げ平均なので、最下位ビットが両方 1 のときだけ 1 引いて切り捨てにする。
+        _mm_sub_epi8(
+            _mm_avg_epu8(a, b),
+            _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi8(1)),
+        )
+    }
+
+    /// Paeth 予測。`a` = 左、`b` = 上、`c` = 左上（すべて 16 ビットレーン）。タイの順序はスカラー版と同じ。
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    fn paeth_pred(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
+        let pa = _mm_sub_epi16(b, c);
+        let pb = _mm_sub_epi16(a, c);
+        let pc = _mm_add_epi16(pa, pb);
+        let (pa, pb, pc) = (abs16(pa), abs16(pb), abs16(pc));
+        let not_a = _mm_or_si128(_mm_cmpgt_epi16(pa, pb), _mm_cmpgt_epi16(pa, pc));
+        let c_over_b = _mm_cmpgt_epi16(pb, pc);
+        let bc = _mm_or_si128(_mm_andnot_si128(c_over_b, b), _mm_and_si128(c_over_b, c));
+        _mm_or_si128(_mm_andnot_si128(not_a, a), _mm_and_si128(not_a, bc))
+    }
+
+    /// 末尾画素（BPP = 3 のとき 4 バイト読み書きが行末を越えるので、この画素だけスカラーで解く）。
+    ///
+    /// # Safety
+    /// `n >= 1` 画素ぶんの `src`/`dst`/`prev` が有効であること。
+    #[target_feature(enable = "sse2")]
+    unsafe fn last_pixel_scalar<const BPP: usize>(
+        filter: u8,
+        src: *const u8,
+        dst: *mut u8,
+        prev: *const u8,
+        n: usize,
+    ) {
+        for k in 0..BPP {
+            let i = (n - 1) * BPP + k;
+            // SAFETY: `i < n * BPP`、`i >= BPP` のときの左隣も範囲内。
+            let (x, b, a, c) = unsafe {
+                let has_left = n >= 2;
+                (
+                    *src.add(i),
+                    *prev.add(i),
+                    if has_left { *dst.add(i - BPP) } else { 0 },
+                    if has_left { *prev.add(i - BPP) } else { 0 },
+                )
+            };
+            let v = match filter {
+                0 => x,
+                1 => x.wrapping_add(a),
+                2 => x.wrapping_add(b),
+                3 => x.wrapping_add(((a as u16 + b as u16) >> 1) as u8),
+                _ => x.wrapping_add(super::paeth(a, b, c)),
+            };
+            // SAFETY: 同上。
+            unsafe { *dst.add(i) = v };
+        }
+    }
+
+    /// 1 行（`stride` = n 画素 * BPP バイト、n >= 1）を解除する。`filter` は 0..=4。
+    ///
+    /// # Safety
+    /// - `src`/`prev` は `stride` バイト読め、`dst` は `stride` バイト書けること。`prev` は他と重ならない。
+    /// - `src` と `dst` は同一でもよい（`src >= dst`）。ただし画素 i の出力を書く時点で、画素 i 以降の入力が
+    ///   壊れないこと: `src == dst + shift` かつ `shift >= 1` なら成り立つ（BPP = 4）。
+    /// - BPP = 3 のときは 4 バイト書き込みが次画素の先頭へはみ出すので、`src` と `dst` は重ならないこと。
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn unfilter<const BPP: usize>(
+        filter: u8,
+        src: *const u8,
+        dst: *mut u8,
+        prev: *const u8,
+        stride: usize,
+    ) {
+        debug_assert!(BPP == 3 || BPP == 4);
+        let n = stride / BPP;
+        // BPP = 3 は 4 バイトロードが行末を越えないよう最後の 1 画素をスカラーに回す。
+        let simd_n = if BPP == 3 { n - 1 } else { n };
+        // SAFETY: 以降のポインタ演算はすべて `i < simd_n` かつ 1 画素ぶん (+ BPP = 3 のとき 1 バイト、
+        // ただし最終 SIMD 画素の次に最低 1 画素残してあるので行内) に収まる。
+        unsafe {
+            match filter {
+                0 => std::ptr::copy(src, dst, stride),
+                1 => {
+                    let mut a = _mm_setzero_si128();
+                    for i in 0..simd_n {
+                        a = _mm_add_epi8(load_px(src.add(i * BPP)), a);
+                        store_px(dst.add(i * BPP), a);
+                    }
+                }
+                2 => {
+                    // 1 画素ずつだと 4 バイトしか進まないので、行全体を 16 バイト単位で足す。
+                    let mut i = 0;
+                    while i + 16 <= stride {
+                        let x = _mm_loadu_si128(src.add(i).cast());
+                        let b = _mm_loadu_si128(prev.add(i).cast());
+                        _mm_storeu_si128(dst.add(i).cast(), _mm_add_epi8(x, b));
+                        i += 16;
+                    }
+                    while i < stride {
+                        *dst.add(i) = (*src.add(i)).wrapping_add(*prev.add(i));
+                        i += 1;
+                    }
+                    return;
+                }
+                3 => {
+                    let mut a = _mm_setzero_si128();
+                    for i in 0..simd_n {
+                        let b = load_px(prev.add(i * BPP));
+                        let out = _mm_add_epi8(load_px(src.add(i * BPP)), avg_floor(a, b));
+                        store_px(dst.add(i * BPP), out);
+                        a = out;
+                    }
+                }
+                _ => {
+                    let zero = _mm_setzero_si128();
+                    let mut a16 = zero;
+                    let mut c16 = zero;
+                    for i in 0..simd_n {
+                        let b16 = _mm_unpacklo_epi8(load_px(prev.add(i * BPP)), zero);
+                        let pred = paeth_pred(a16, b16, c16);
+                        let out =
+                            _mm_add_epi8(load_px(src.add(i * BPP)), _mm_packus_epi16(pred, pred));
+                        store_px(dst.add(i * BPP), out);
+                        a16 = _mm_unpacklo_epi8(out, zero);
+                        c16 = b16;
+                    }
+                }
+            }
+            if BPP == 3 {
+                last_pixel_scalar::<BPP>(filter, src, dst, prev, n);
+            }
+        }
+    }
 }
 
 /// 1 行に 5 種類のフィルタ (None/Sub/Up/Average/Paeth) を適用しつつ MSAD コストも同時に計算する。
@@ -498,6 +732,64 @@ mod tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*seed >> 33) as u8
+    }
+
+    /// 全チャンネル幅（1=Gray/Palette, 2=GrayAlpha, 3=RGB, 4=RGBA）と全フィルタで、
+    /// `unfilter_row_to` / `unfilter_row_in_place`（3/4 バイト/画素の SSE2 経路を含む）が
+    /// スカラー版とビット完全一致する。
+    #[test]
+    fn simd_unfilter_matches_scalar() {
+        let mut seed = 1234u64;
+        for channels in [1usize, 2, 3, 4] {
+            for px in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 100] {
+                let stride = px * channels;
+                for filter in 0u8..=4 {
+                    for round in 0..8 {
+                        let mut fill = |n: usize| -> Vec<u8> {
+                            (0..n)
+                                .map(|_| match (round, lcg(&mut seed)) {
+                                    (0, _) => 255,
+                                    (1, v) => v & 1,
+                                    (_, v) => v,
+                                })
+                                .collect()
+                        };
+                        let src = fill(stride);
+                        let prev = fill(stride);
+
+                        let mut want = src.clone();
+                        unfilter_row_scalar(filter, &mut want, 0, &prev, channels, stride).unwrap();
+
+                        let mut got = vec![0u8; stride];
+                        unfilter_row_to(filter, &src, &mut got, &prev, channels).unwrap();
+                        assert_eq!(got, want, "to ch={channels} px={px} f={filter} r={round}");
+
+                        if channels == 4 {
+                            for shift in [1usize, 2, 5, stride + 1] {
+                                let mut buf = vec![0u8; shift + stride];
+                                buf[shift..].copy_from_slice(&src);
+                                unfilter_row_in_place(filter, &mut buf, shift, &prev, 4, stride)
+                                    .unwrap();
+                                assert_eq!(
+                                    &buf[..stride],
+                                    &want[..],
+                                    "in-place px={px} f={filter} shift={shift}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_filter_type_is_an_error() {
+        let src = vec![0u8; 12];
+        let mut dst = vec![0u8; 12];
+        assert!(unfilter_row_to(5, &src, &mut dst, &src, 3).is_err());
+        let mut buf = vec![0u8; 16];
+        assert!(unfilter_row_in_place(9, &mut buf, 4, &src, 4, 12).is_err());
     }
 
     #[test]
@@ -907,6 +1199,14 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn decode_palette_with_trns_matches_image_crate() {
+        let png = png_palette_bytes();
+        let ours = decode(&png).unwrap();
+        let theirs = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(ours.rgba, theirs.as_raw().as_slice());
     }
 
     #[test]

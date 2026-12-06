@@ -1458,3 +1458,66 @@ fn all_ok_tags_from_compat_table_appear_in_fragment_corpus() {
         "✅ タグのうちフラグメント断片に出現しないものがあります（テスト漏れ）: {missing:#?}"
     );
 }
+
+// =====================================================================
+// 画像の先読みヒント（シナリオ先読み）
+// =====================================================================
+
+fn prefetch_hints(log: &[String]) -> Vec<&String> {
+    log.iter()
+        .filter(|l| l.starts_with("prefetch_images "))
+        .collect()
+}
+
+/// 実行位置より先にある [image] は、実際にロードされるより前に先読みヒントとして出る。
+#[test]
+fn lookahead_hints_upcoming_images_before_they_are_loaded() {
+    let frag = r#"
+[eval exp="f.x = 1"]
+[image layer=base page=back storage="assets/solid.png"]
+[image layer=0 page=back storage="assets/chara.png"]
+[image layer=nosuchlayer storage="assets/ghost.png"]
+[image layer=base storage="&f.dyn"]
+"#;
+    let v8_log = run_v8(frag, &[]);
+    let tsint_log = run_tsint(frag, &[]);
+    // 読めない画像のエラーログには実行ごとの一時パスが入るので、ログ全体ではなくヒント行を比べる。
+    assert_eq!(prefetch_hints(&v8_log), prefetch_hints(&tsint_log));
+
+    let hints = prefetch_hints(&v8_log);
+    assert_eq!(hints.len(), 1, "{hints:?}");
+    assert_eq!(
+        hints[0],
+        "prefetch_images assets/solid.png,assets/chara.png"
+    );
+    let hint_at = v8_log
+        .iter()
+        .position(|l| l.starts_with("prefetch_images "))
+        .unwrap();
+    let load_at = v8_log
+        .iter()
+        .position(|l| l.contains("layer_load_image"))
+        .unwrap();
+    assert!(hint_at < load_at, "ヒントは実ロードより前: {v8_log:#?}");
+    assert!(
+        !v8_log
+            .iter()
+            .any(|l| l.starts_with("prefetch_images") && l.contains("ghost"))
+    );
+}
+
+/// マクロ越しの [image]（`storage=%param`）も、呼び出し側の引数で解決して先読みする。
+/// 窓の半分を過ぎてから再走査するので、マクロ定義より前の最初の走査で見送られたものも拾える。
+#[test]
+fn lookahead_resolves_image_macros_with_call_arguments() {
+    let mut frag =
+        String::from(r#"[macro name=showbg][image layer=base page=back storage=%file][endmacro]"#);
+    for _ in 0..40 {
+        frag.push_str("\n[eval exp=\"f.n = 1\"]");
+    }
+    frag.push_str("\n[showbg file=\"assets/solid.png\"]\n[showbg file=\"assets/solid.png\"]");
+    let log = run_tsint(&frag, &[]);
+    let hints = prefetch_hints(&log);
+    assert_eq!(hints.len(), 1, "同じ画像は 1 回だけ依頼する: {hints:?}");
+    assert!(hints[0].contains("assets/solid.png"), "{hints:?}");
+}

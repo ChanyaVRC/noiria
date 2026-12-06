@@ -208,6 +208,8 @@ declare module "noiria:api" {
     thumbCapture(w?: number, h?: number): void;
     /** セーブ一覧のサムネイルを w x h の寸法で別スレッドに先読みする（初回に開くときの復号待ちを避ける）。 */
     prefetchSaveThumbs(w: number, h: number): void;
+    /** シナリオが近く表示する画像を別スレッドで先にデコードしておく（表示時の読込待ちを避ける）。 */
+    prefetchImages(paths: string[]): void;
     /** ゲーム資産の画像を w x h の縮小サムネイルにして別スレッドに先読みする（ギャラリーの初回表示用）。 */
     prefetchImagesScaled(paths: string[], w: number, h: number): void;
     /** 保持中のサムネイルを `<slot>.png` へ書く。 */
