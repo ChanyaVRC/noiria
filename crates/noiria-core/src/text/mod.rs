@@ -231,6 +231,10 @@ const FALLBACK_CHAIN: [&str; 5] = [
 /// せいぜい数十〜百数十グリフなので余裕を持たせる。
 const GLYPH_CACHE_CAPACITY: usize = 1024;
 
+/// フォントあたりのグリフマスク総バイト数の上限（4 MiB）。40px 前後の本文なら 1024 グリフが
+/// 収まり、見出しのような大きな字ばかりでもグリフ数の上限より先にこちらで頭打ちになる。
+const GLYPH_CACHE_MAX_BYTES: usize = 4 << 20;
+
 /// インライン画像キャッシュの総バイト数上限（16 MiB）。
 const IMAGE_CACHE_MAX_BYTES: usize = 16 << 20;
 
@@ -394,6 +398,15 @@ impl Default for TextEngine {
     }
 }
 
+#[derive(Clone, Copy)]
+struct GlyphPaint {
+    font_size: f32,
+    fill: [u8; 4],
+    outline_color: [u8; 4],
+    outline_width: u32,
+    bold: bool,
+}
+
 impl TextEngine {
     /// システムフォントレジストリ（プロセス内で 1 回だけスキャン）を使って初期化する。
     pub fn new() -> Self {
@@ -473,7 +486,7 @@ impl TextEngine {
         let id = self.fonts.len() as u32;
         self.fonts.push(LoadedFont {
             font,
-            cache: GlyphCache::new(GLYPH_CACHE_CAPACITY),
+            cache: GlyphCache::with_limits(GLYPH_CACHE_CAPACITY, GLYPH_CACHE_MAX_BYTES),
         });
         self.font_ids.insert(key.clone(), id);
         id
@@ -574,30 +587,25 @@ impl TextEngine {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_styled_glyph(
         &mut self,
         font_id: u32,
         gid: u16,
-        font_size: f32,
-        fill: [u8; 4],
-        outline_color: [u8; 4],
-        outline_width: u32,
-        bold: bool,
+        paint: GlyphPaint,
     ) -> (f32, i32, i32, Option<Arc<Pixmap>>) {
-        let size_key = size_q6(font_size);
+        let size_key = size_q6(paint.font_size);
         let styled_key = StyledGlyphKey {
             font_id,
             gid,
             size_q6: size_key,
-            fill,
-            outline_color,
-            outline_width,
-            bold,
+            fill: paint.fill,
+            outline_color: paint.outline_color,
+            outline_width: paint.outline_width,
+            bold: paint.bold,
         };
         let cached_styled = self.styled_cache.get(&styled_key);
         let loaded = &mut self.fonts[font_id as usize];
-        let scale = font_size / loaded.font.units_per_em() as f32;
+        let scale = paint.font_size / loaded.font.units_per_em() as f32;
         let advance_px = loaded.font.advance(gid) as f32 * scale;
         let mask = loaded.cache.get_or_insert_with(gid, size_key, || {
             let outline = loaded.font.outline(gid).unwrap_or_default();
@@ -612,10 +620,10 @@ impl TextEngine {
                     mask.width,
                     mask.height,
                     &mask.data,
-                    fill,
-                    outline_color,
-                    outline_width,
-                    bold,
+                    paint.fill,
+                    paint.outline_color,
+                    paint.outline_width,
+                    paint.bold,
                 ));
                 self.styled_cache.insert(styled_key, Arc::clone(&p));
                 Some(p)
@@ -773,11 +781,13 @@ impl TextEngine {
                 let (advance_px, left, top, pixmap) = self.render_styled_glyph(
                     font_id,
                     gid,
-                    seg_size,
-                    fill,
-                    seg_edge_color,
-                    style.outline_width.min(MAX_OUTLINE_WIDTH),
-                    seg_bold,
+                    GlyphPaint {
+                        font_size: seg_size,
+                        fill,
+                        outline_color: seg_edge_color,
+                        outline_width: style.outline_width.min(MAX_OUTLINE_WIDTH),
+                        bold: seg_bold,
+                    },
                 );
 
                 resolved.push(Resolved {
@@ -920,11 +930,13 @@ impl TextEngine {
             let (advance_px, left, top, pixmap) = self.render_styled_glyph(
                 font_id,
                 gid,
-                ruby_font_size,
-                style.color,
-                [0, 0, 0, 0],
-                0,
-                false,
+                GlyphPaint {
+                    font_size: ruby_font_size,
+                    fill: style.color,
+                    outline_color: [0, 0, 0, 0],
+                    outline_width: 0,
+                    bold: false,
+                },
             );
             total_w += advance_px;
             let Some(pixmap) = pixmap else {

@@ -9,6 +9,21 @@ pub enum ScrollDir {
     Bottom,
 }
 
+/// 画素座標の矩形（左上 `x`,`y` と幅 `w`・高さ `h`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    pub fn is_empty(&self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+}
+
 /// プリマルチプライ済み RGBA8 バッファ。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pixmap {
@@ -144,6 +159,27 @@ impl Pixmap {
         }
     }
 
+    /// `r`（バッファ外は切り詰める）を不透明色 (straight RGBA) で塗りつぶす。
+    pub fn fill_rect(&mut self, r: Rect, rgba: [u8; 4]) {
+        let a = rgba[3] as u32;
+        let px = [
+            ((rgba[0] as u32 * a + 127) / 255) as u8,
+            ((rgba[1] as u32 * a + 127) / 255) as u8,
+            ((rgba[2] as u32 * a + 127) / 255) as u8,
+            rgba[3],
+        ];
+        let x0 = r.x.min(self.width) as usize;
+        let x1 = r.x.saturating_add(r.w).min(self.width) as usize;
+        let y1 = r.y.saturating_add(r.h).min(self.height) as usize;
+        let stride = self.width as usize * 4;
+        for y in (r.y as usize).min(y1)..y1 {
+            let row = &mut self.data[y * stride + x0 * 4..y * stride + x1 * 4];
+            for chunk in row.as_chunks_mut::<4>().0 {
+                chunk.copy_from_slice(&px);
+            }
+        }
+    }
+
     /// 角丸矩形を塗る（メッセージボックス背景用）。straight RGBA 指定。
     pub fn fill_rounded_rect(
         &mut self,
@@ -209,19 +245,41 @@ impl Pixmap {
         opacity: u8,
         max_w: Option<u32>,
     ) {
+        let all = Rect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        };
+        self.blit_over_within(src, x, y, opacity, max_w, all);
+    }
+
+    /// `blit_over_clipped` の変種。書き込みを `clip` の内側に限る（ダーティ矩形の部分再合成用）。
+    /// 合成は画素ごとに独立なので、`clip` の内側の結果は `blit_over_clipped` と同じになる。
+    pub fn blit_over_within(
+        &mut self,
+        src: &Pixmap,
+        x: i32,
+        y: i32,
+        opacity: u8,
+        max_w: Option<u32>,
+        clip: Rect,
+    ) {
         if opacity == 0 {
             return;
         }
         let o = opacity as u32;
-        let dst_w = self.width as i32;
-        let dst_h = self.height as i32;
+        let clip_x0 = clip.x.min(self.width) as i32;
+        let clip_y0 = clip.y.min(self.height) as i32;
+        let clip_x1 = clip.x.saturating_add(clip.w).min(self.width) as i32;
+        let clip_y1 = clip.y.saturating_add(clip.h).min(self.height) as i32;
         let src_w = src.width.min(max_w.unwrap_or(u32::MAX)) as i32;
         let src_h = src.height as i32;
 
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = x.saturating_add(src_w).min(dst_w);
-        let y1 = y.saturating_add(src_h).min(dst_h);
+        let x0 = x.max(clip_x0);
+        let y0 = y.max(clip_y0);
+        let x1 = x.saturating_add(src_w).min(clip_x1);
+        let y1 = y.saturating_add(src_h).min(clip_y1);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -605,21 +663,39 @@ impl Pixmap {
 
     /// softbuffer 用の 0x00RRGGBB u32 列へ変換（黒背景へフラット化）。
     pub fn to_bgrx_u32(&self, out: &mut [u32]) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 availability was checked above.
-                unsafe { simd::to_bgrx_u32_avx2(&self.data, out) };
-                return;
-            }
-            if is_x86_feature_detected!("ssse3") {
-                // SAFETY: SSSE3 availability was checked above.
-                unsafe { simd::to_bgrx_u32_ssse3(&self.data, out) };
-                return;
-            }
-        }
-        to_bgrx_u32_scalar(&self.data, out);
+        to_bgrx_u32_dispatch(&self.data, out);
     }
+
+    /// `to_bgrx_u32` の部分版: `out`（このバッファと同じ幅・行順の u32 列）のうち `r` の内側だけを書き換える。
+    pub fn to_bgrx_u32_rect(&self, out: &mut [u32], r: Rect) {
+        let w = self.width as usize;
+        let x0 = r.x.min(self.width) as usize;
+        let x1 = r.x.saturating_add(r.w).min(self.width) as usize;
+        let y1 = r.y.saturating_add(r.h).min(self.height) as usize;
+        for y in (r.y as usize).min(y1)..y1 {
+            let Some(dst) = out.get_mut(y * w + x0..y * w + x1) else {
+                return;
+            };
+            to_bgrx_u32_dispatch(&self.data[(y * w + x0) * 4..(y * w + x1) * 4], dst);
+        }
+    }
+}
+
+fn to_bgrx_u32_dispatch(src: &[u8], out: &mut [u32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was checked above.
+            unsafe { simd::to_bgrx_u32_avx2(src, out) };
+            return;
+        }
+        if is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 availability was checked above.
+            unsafe { simd::to_bgrx_u32_ssse3(src, out) };
+            return;
+        }
+    }
+    to_bgrx_u32_scalar(src, out);
 }
 
 #[inline]

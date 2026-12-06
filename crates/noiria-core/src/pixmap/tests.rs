@@ -729,3 +729,102 @@ fn extract_region_and_blit_handle_extreme_coordinates_without_overflow() {
         assert_eq!(dst.data, orig, "dx={dx} dy={dy}");
     }
 }
+
+/// `blit_over_within` は `clip` の内側では `blit_over_clipped` と同じ画素を書き、外側には触れない
+/// （端数幅・はみ出し・不透明度・見える幅・フレーム外へはみ出す clip を含む）。
+#[test]
+fn blit_over_within_matches_blit_over_clipped_inside_the_clip_only() {
+    let mut seed = 0xC11Fu64;
+    let (w, h) = (37u32, 29u32);
+    let mut base = Pixmap::new(w, h);
+    base.data = lcg_bytes(&mut seed, (w * h * 4) as usize);
+    let base = Pixmap::from_rgba_straight(w, h, &base.data);
+    for case in 0..200 {
+        let (sw, sh) = (1 + (case * 7) % 45, 1 + (case * 11) % 33);
+        let src_rgba = lcg_bytes(&mut seed, (sw * sh * 4) as usize);
+        let src = Pixmap::from_rgba_straight(sw, sh, &src_rgba);
+        let r = lcg_bytes(&mut seed, 8);
+        let (x, y) = (r[0] as i32 % 60 - 20, r[1] as i32 % 50 - 15);
+        let opacity = [255u8, 128, 1, 0][r[2] as usize % 4];
+        let max_w = [None, Some(3), Some(sw / 2)][r[3] as usize % 3];
+        let clip = Rect {
+            x: r[4] as u32 % 45,
+            y: r[5] as u32 % 35,
+            w: r[6] as u32 % 40,
+            h: r[7] as u32 % 30,
+        };
+        let mut full = base.clone();
+        full.blit_over_clipped(&src, x, y, opacity, max_w);
+        let mut part = base.clone();
+        part.blit_over_within(&src, x, y, opacity, max_w, clip);
+        for py in 0..h {
+            for px in 0..w {
+                let i = ((py * w + px) * 4) as usize;
+                let inside =
+                    px >= clip.x && px < clip.x + clip.w && py >= clip.y && py < clip.y + clip.h;
+                let want = if inside { &full.data } else { &base.data };
+                assert_eq!(
+                    part.data[i..i + 4],
+                    want[i..i + 4],
+                    "case {case} ({px},{py})"
+                );
+            }
+        }
+    }
+}
+
+/// `to_bgrx_u32_rect` / `fill_rect` は矩形（フレーム外は切り詰め）の内側だけを、全面版と同じ値で書き換える。
+#[test]
+fn rect_variants_of_fill_and_bgrx_touch_only_the_rect() {
+    let mut seed = 0xB64Fu64;
+    let (w, h) = (23u32, 17u32);
+    let mut pm = Pixmap::new(w, h);
+    pm.data = lcg_bytes(&mut seed, (w * h * 4) as usize);
+    let mut full = vec![0u32; (w * h) as usize];
+    pm.to_bgrx_u32(&mut full);
+    for r in [
+        Rect { x: 0, y: 0, w, h },
+        Rect {
+            x: 3,
+            y: 2,
+            w: 9,
+            h: 5,
+        },
+        Rect {
+            x: 20,
+            y: 15,
+            w: 10,
+            h: 10,
+        },
+        Rect {
+            x: 30,
+            y: 1,
+            w: 2,
+            h: 2,
+        },
+        Rect {
+            x: 5,
+            y: 5,
+            w: 0,
+            h: 4,
+        },
+    ] {
+        let mut out = vec![0xDEAD_BEEFu32; (w * h) as usize];
+        pm.to_bgrx_u32_rect(&mut out, r);
+        let mut filled = pm.clone();
+        filled.fill_rect(r, [10, 200, 30, 255]);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let inside = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+                assert_eq!(out[i], if inside { full[i] } else { 0xDEAD_BEEF }, "{r:?}");
+                let want: [u8; 4] = if inside {
+                    [10, 200, 30, 255]
+                } else {
+                    pm.data[i * 4..i * 4 + 4].try_into().unwrap()
+                };
+                assert_eq!(filled.data[i * 4..i * 4 + 4], want, "{r:?}");
+            }
+        }
+    }
+}

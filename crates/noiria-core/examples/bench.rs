@@ -13,7 +13,7 @@ use noiria_core::font::registry::FontRegistry;
 use noiria_core::mixer::{BufferSource, Mixer, Resampler};
 use noiria_core::pak;
 use noiria_core::pixmap::{Pixmap, ScrollDir};
-use noiria_core::scale::scale_bilinear;
+use noiria_core::scale::{scale_bilinear, scale_bilinear_dirty};
 use noiria_core::scene::{LayerKind, Page, Scene, TextContent, TextReveal};
 use noiria_core::text::{TextEngine, TextSegment, TextStyle};
 use noiria_core::transition::{TransMethod, Transition};
@@ -178,6 +178,66 @@ fn bench_resolution(label: &str, w: u32, h: u32) {
     });
     scene.layer_mut(Page::Fore, msg).unwrap().x = 40;
 
+    // 差分合成（`ComposeBufs::compose`）: 前フレームから変わった矩形だけを合成し直す。
+    let mut inc = ComposeBufs::new(w, h);
+    inc.compose(&scene, now);
+    bench_n(&format!("compose static (damage) {label}"), 3, 60, || {
+        black_box(inc.compose(&scene, now).1);
+    });
+    bench_n(
+        &format!("compose top-layer moving (damage) {label}"),
+        3,
+        60,
+        || {
+            step = (step + 1) & 1;
+            scene.layer_mut(Page::Fore, msg).unwrap().x = 40 + step;
+            black_box(inc.compose(&scene, now).1);
+        },
+    );
+    scene.layer_mut(Page::Fore, msg).unwrap().x = 40;
+    // 文字送り: 1 フレームに 1 グリフずつ表示が進む（`compose_frame` の全面合成と比べる）。
+    let cps = 60.0;
+    let glyph = std::time::Duration::from_secs_f64(1.0 / cps as f64);
+    scene
+        .layer_mut(Page::Fore, msg)
+        .unwrap()
+        .text
+        .as_mut()
+        .unwrap()
+        .reveal = TextReveal {
+        from_glyph: 0,
+        start: Some(now),
+        cps,
+    };
+    let mut k = 0u32;
+    bench_n(
+        &format!("compose text reveal 1 glyph/frame {label}"),
+        3,
+        30,
+        || {
+            k = (k + 1) % 40;
+            compose_frame(&scene, now + glyph * k, &mut bufs, &mut frame);
+        },
+    );
+    inc.compose(&scene, now);
+    bench_n(
+        &format!("compose text reveal 1 glyph/frame (damage) {label}"),
+        3,
+        30,
+        || {
+            k = (k + 1) % 40;
+            black_box(inc.compose(&scene, now + glyph * k).1);
+        },
+    );
+    scene
+        .layer_mut(Page::Fore, msg)
+        .unwrap()
+        .text
+        .as_mut()
+        .unwrap()
+        .reveal
+        .start = None;
+
     scene.transition = Some(Box::new(Transition {
         method: TransMethod::Crossfade,
         start: now,
@@ -216,6 +276,15 @@ fn main() {
         });
         bench_n(&format!("scale 720p->{dw}x{dh} (4T)"), 2, 30, || {
             scale_bilinear(&src32, 1280, 720, &mut dst, dw, dh, 4);
+        });
+        bench_n(&format!("scale 720p->{dw}x{dh} dirty 48x48"), 2, 60, || {
+            black_box(scale_bilinear_dirty(
+                &src32,
+                (1280, 720),
+                &mut dst,
+                (dw, dh),
+                (600, 560, 48, 48),
+            ));
         });
     }
 

@@ -322,3 +322,29 @@ fn text_engine_matches_direct_rasterize_arial() {
         eprintln!("arial.ttf が見つからないためスキップされました");
     }
 }
+
+#[test]
+fn glyph_cache_evicts_lru_beyond_the_byte_limit_and_tracks_bytes() {
+    let mut cache = GlyphCache::with_limits(100, 10);
+    let mk = |n: usize| GlyphMask {
+        width: n as u32,
+        height: 1,
+        left: 0,
+        top: 0,
+        data: vec![7; n],
+    };
+    cache.get_or_insert_with(1, 100, || mk(4));
+    cache.get_or_insert_with(2, 100, || mk(4));
+    assert_eq!(cache.bytes(), 8);
+    cache.get_or_insert_with(1, 100, || unreachable!("glyph 1 はキャッシュ済み"));
+    // 4 + 4 + 4 > 10 なので LRU の glyph 2 だけが追い出される。
+    cache.get_or_insert_with(3, 100, || mk(4));
+    assert_eq!((cache.len(), cache.bytes()), (2, 8));
+    assert!(cache.get(2, 100).is_none());
+    assert!(cache.get(1, 100).is_some() && cache.get(3, 100).is_some());
+    // 上限を 1 枚で超えるマスクも返すために格納し、他はすべて追い出す。
+    assert_eq!(cache.get_or_insert_with(4, 100, || mk(12)).data.len(), 12);
+    assert_eq!((cache.len(), cache.bytes()), (1, 12));
+    cache.get_or_insert_with(5, 100, || mk(3));
+    assert_eq!((cache.len(), cache.bytes()), (1, 3));
+}

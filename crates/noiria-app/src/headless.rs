@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossbeam_channel::Receiver;
 use noiria_core::assets::save_png;
-use noiria_core::compose::{ComposeBufs, compose_frame};
-use noiria_core::pixmap::Pixmap;
+use noiria_core::compose::ComposeBufs;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
@@ -120,7 +119,7 @@ fn choreography_click(step: usize) -> (f64, f64) {
 /// 仮想クロックを 1 tick 進め、スクリプト側がその時刻の処理を終えるまで待つ（固定振付と
 /// スクリプトモードの共通部分。順序の根拠は下記コメント）。
 fn advance_tick(p: &HeadlessParams) {
-    // tick ドレインバリア: 次の周回の compose_frame/スクリーンショットが、この
+    // tick ドレインバリア: 次の周回の合成/スクリーンショットが、この
     // advance を「スクリプト側が処理し切った」後の状態で行われるようにする
     // （`wait_for_tick_drain`/`TickSync` のドキュメント参照）。
     //
@@ -198,7 +197,6 @@ pub(crate) fn run_headless(mut p: HeadlessParams) -> Result<()> {
     }
     std::fs::create_dir_all(&p.out_dir)?;
     let mut bufs = ComposeBufs::new(p.width, p.height);
-    let mut frame = Pixmap::new(p.width, p.height);
 
     let end = p.start + p.duration;
     let mut last_shot = p.clock.now();
@@ -271,7 +269,7 @@ pub(crate) fn run_headless(mut p: HeadlessParams) -> Result<()> {
         {
             let mut scene = p.scene.lock_unpoisoned();
             step_scene_animations(&p, &mut scene, now);
-            compose_frame(&scene, now, &mut bufs, &mut frame);
+            bufs.compose(&scene, now);
         }
 
         // スクリーンショット: 起動1.5秒後に1枚、以降2.5秒毎
@@ -289,7 +287,7 @@ pub(crate) fn run_headless(mut p: HeadlessParams) -> Result<()> {
                 hover_shot_at = None;
             }
             let path = p.out_dir.join(format!("frame_{shot_no:02}{suffix}.png"));
-            if let Err(e) = save_png(&frame, &path) {
+            if let Err(e) = save_png(bufs.frame(), &path) {
                 log::warn!("スクリーンショット保存失敗: {e:#}");
             }
             shot_no += 1;
@@ -351,10 +349,10 @@ pub(crate) fn run_headless(mut p: HeadlessParams) -> Result<()> {
     // 最終フレーム
     {
         let scene = p.scene.lock_unpoisoned();
-        compose_frame(&scene, p.clock.now(), &mut bufs, &mut frame);
+        bufs.compose(&scene, p.clock.now());
     }
     let path = p.out_dir.join("frame_final.png");
-    save_png(&frame, &path)?;
+    save_png(bufs.frame(), &path)?;
     log::info!("自動テスト完了: {} 枚のフレームを保存", shot_no + 1);
     Ok(())
 }
@@ -368,7 +366,6 @@ pub(crate) fn run_headless(mut p: HeadlessParams) -> Result<()> {
 fn run_script(p: HeadlessParams, steps: Vec<Step>) -> Result<()> {
     std::fs::create_dir_all(&p.out_dir)?;
     let mut bufs = ComposeBufs::new(p.width, p.height);
-    let mut frame = Pixmap::new(p.width, p.height);
     let n_steps = steps.len();
     let mut runner = Runner::new(steps);
     let mut shots = 0u32;
@@ -433,10 +430,10 @@ fn run_script(p: HeadlessParams, steps: Vec<Step>) -> Result<()> {
                 Step::Shot(name) => {
                     {
                         let scene = p.scene.lock_unpoisoned();
-                        compose_frame(&scene, p.clock.now(), &mut bufs, &mut frame);
+                        bufs.compose(&scene, p.clock.now());
                     }
                     let path = p.out_dir.join(format!("{name}.png"));
-                    save_png(&frame, &path)?;
+                    save_png(bufs.frame(), &path)?;
                     shots += 1;
                 }
             }
