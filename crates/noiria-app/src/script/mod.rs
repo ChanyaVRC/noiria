@@ -214,6 +214,7 @@ extension!(
         ops_sys::op_screenshot,
         ops_sys::op_thumb_capture,
         ops_sys::op_prefetch_save_thumbs,
+        ops_sys::op_prefetch_images,
         ops_sys::op_prefetch_images_scaled,
         ops_sys::op_thumb_save,
         ops_sys::op_wall_clock_string,

@@ -116,6 +116,8 @@ ops 呼び出し列比較（`script/tag_harness.rs` が同じ `.ks` 断片を両
 
 - **画像**: PNG（8bit 非インターレース）・ベースライン JPEG・NIMG を自作デコーダで、WebP（VP8L ロスレス / lossy）を `codec/webp.rs`（`image-webp` を 1 モジュールに隔離）で読む。形式は拡張子ではなくマジックバイトで判定し、非対応形式は明確なエラーを返す。PNG エンコード（スクリーンショット/セーブサムネイル用）は IHDR/IDAT(zlib)/IEND と CRC32 を自作している。
   - **NIMG**（`codec/nimg.rs`）: pack が `.png` の代わりに格納する自作のロスレス画像形式。subtract-green → 32px タイルごとの予測（Sub/Up/Avg/Paeth/MED）→ 残差を 19 コンテキストの rANS で符号化し、画像を最大 64 本の横帯（strip）に分けて独立に符号化する。26 万画素以上かつ複数帯なら帯ごとに並列デコードする。壊れた入力は `Err` を返す（各帯の終端状態とストリーム長まで検査する）。
+- **JPEG の並列デコード**: リスタート間隔（DRI）つきのベースライン JPEG は、画素数が約 50 万以上のとき、エントロピー符号化データを RST マーカーで区間に分けて複数スレッドで復号し（区間ごとに DC 予測が 0 に戻るので独立に復号できる）、YCbCr→RGBA 変換も行バンドに分けて並列に行う。結果は逐次デコードとビット単位で一致する。RST の個数が DRI と合わない・RST 以外のマーカーが混ざる等、逐次と同じ解釈にできないストリームは逐次経路に戻り、従来と同じエラーを返す。リスタートなしの JPEG はエントロピー復号を逐次で行い、画素数が十分な場合は YCbCr→RGBA 変換のみ行バンドで並列化する。
+- **PNG のフィルタ解除**: 3 / 4 バイト/画素（RGB・RGBA）の Sub / Up / Average / Paeth は SSE2（x86_64 の標準機能）で 1 画素ずつ解く。スカラー実装とビット完全一致（差分テスト）で、それ以外の色型・x86_64 以外ではスカラー実装を使う。
 - **SIMD**: x86_64 では実行時に CPU 機能を検出し、AES-NI（AES-256-CTR）・AVX2（ChaCha20 の 8 ブロック並列、JPEG の IDCT と YCbCr→RGB 変換）・PCLMULQDQ（CRC32）を使う。どれもスカラー実装と出力がビット単位で一致し（差分テストで確認）、機能が無い CPU や x86_64 以外ではスカラー実装に戻る。
 - **`GameDir`**（`assets.rs`）: すべてのゲーム資産（画像/フォント/音声/動画/スクリプトモジュール）の読み込みはこの 1 点に集約する。`Backend::Dir`（実ディレクトリ）と `Backend::Pak`（NPK2 / NPK1 pak）の 2 種類があり、パスジェイル（`..`・絶対パス・ドライブレターの拒否）は両方で共通。
 - **pak**（`pak.rs`）: エントリ本体とインデックス（ファイル名一覧）を暗号化する。書き出しの既定は NPK2（AES-256-CTR）、旧形式 NPK1（ChaCha20, RFC 8439）も書き出せる（`noiria-pack --pak-format npk1`）。両形式はレイアウトが同じで暗号だけが異なり、`Pak::open` / `Pak::open_file` はマジックで判別してどちらも読む。脅威モデルは「エクスプローラで素材を気軽に抜き出す」程度の抑止で、MAC は持たず、整合性は各エントリの CRC32（展開後の平文）で確認する。ファイルレイアウトの詳細は `pak.rs` の冒頭ドキュメントを参照。
@@ -148,6 +150,7 @@ ops 呼び出し列比較（`script/tag_harness.rs` が同じ `.ks` 断片を両
 
 - **ストリーミング**: 音声・動画・pak はいずれも定数〜上限つきのメモリで動く（上記）。
 - **画像キャッシュ**: 一般 `[image]` 向けに 64 MiB のバイト上限つき LRU（`UiCaches::images`、デコード済み `Arc<Pixmap>` を共有）、インライン画像向けに 16 MiB 上限の LRU（`TextEngine::image_cache`）。
+- **画像の先読み**: KAG プレイヤーは実行位置から先 64 コマンドの `[image]` / `[pimage]`（マクロ経由は呼び出し引数で解決、`&` 式や解決できない `%param` は見送る）を走査し、まだ依頼していない画像を `api.sys.prefetchImages` で `Prefetcher`（`script/ui_cache.rs`、1 本のワーカースレッド）へ渡す。ワーカーは画像をデコードして `UiCaches::images` へ入れるので、実表示の `load_image_cached` はキャッシュに当たる。ワーカーがデコード中の画像は表示側が二重にデコードせず完了を待つ（失敗時は待機を解いて表示側が従来どおりエラーにする）。1 回の依頼は 8 枚、待機は 32 枚、1 ジョブの挿入は 32 MiB（キャッシュ上限の半分）まで。先読みは同じ `load_image_checked` の結果を入れるだけなので表示結果は変わらない。
 - **CPU コンポジタ**: SIMD カーネル（`blit_over_clipped` / `lerp_from` / `universal_from` / `to_bgrx_u32` / `from_rgba_straight`）はスカラー実装とビット完全一致をテストで保証する。`scale_bilinear` は永続ワーカープールと `AxisCache` を使う。
 - **ビルド**: `[profile.dist]` は release（`opt-level=3`）+ `lto=thin` + `strip=symbols` + `panic=abort`。`panic=abort` はコードが `catch_unwind` を使わないことを前提にする。
 - **tsint**: O(1) ハイブリッド `PropMap`、反復 undo-trail 正規表現、非キャプチャローカル変数の非ボックス化、trial-deletion 循環参照回収 GC を備える。

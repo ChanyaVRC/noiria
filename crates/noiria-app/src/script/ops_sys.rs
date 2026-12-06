@@ -163,6 +163,17 @@ pub(crate) fn op_prefetch_save_thumbs(state: &mut OpState, w: f64, h: f64) {
         .prefetch_save_thumbs(to_u32(w), to_u32(h));
 }
 
+/// シナリオが近く表示する画像（改行区切りのパス）を別スレッドで先にデコードしておく（表示には影響しない）。
+#[op2(fast)]
+pub(crate) fn op_prefetch_images(state: &mut OpState, #[string] paths: &str) {
+    let list = paths
+        .split('\u{a}')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    state.borrow::<EngineState>().prefetch_images(list);
+}
+
 /// ゲーム資産の画像（改行区切りのパス）を w x h の縮小サムネイルにして別スレッドで先に作っておく。
 #[op2(fast)]
 pub(crate) fn op_prefetch_images_scaled(

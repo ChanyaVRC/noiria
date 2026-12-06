@@ -1,6 +1,9 @@
 //! JPEG デコーダ（自作）。ベースライン DCT (SOF0)・ハフマン符号のみ対応。
 //! プログレッシブ (SOF2) や算術符号は非対応。出力は straight RGBA8。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
 use anyhow::{Context, Result, bail, ensure};
 
 pub struct DecodedJpeg {
@@ -362,11 +365,17 @@ pub fn decode(data: &[u8]) -> Result<DecodedJpeg> {
 }
 
 pub fn decode_into(data: &[u8], rgba: &mut Vec<u8>) -> Result<(u32, u32)> {
-    decode_into_impl(data, rgba, true)
+    decode_into_impl(data, rgba, true, Parallel::for_host())
 }
 
-/// `allow_simd` が false ならスカラー経路だけを使う（SIMD 経路との差分テスト用）。
-fn decode_into_impl(data: &[u8], rgba: &mut Vec<u8>, allow_simd: bool) -> Result<(u32, u32)> {
+/// `allow_simd` が false ならスカラー経路だけを使う（SIMD 経路との差分テスト用）。`par` が許す大きさの画像は
+/// リスタート区間のデコードと色変換を並列化する（`Parallel::OFF` で逐次。差分テスト用）。
+fn decode_into_impl(
+    data: &[u8],
+    rgba: &mut Vec<u8>,
+    allow_simd: bool,
+    par: Parallel,
+) -> Result<(u32, u32)> {
     ensure!(
         data.len() > 4 && data[0] == 0xFF && data[1] == 0xD8,
         "JPEG SOI がありません"
@@ -505,6 +514,7 @@ fn decode_into_impl(data: &[u8], rgba: &mut Vec<u8>, allow_simd: bool) -> Result
                     restart_interval,
                     rgba,
                     simd_enabled(allow_simd),
+                    par,
                 );
             }
             _ => {} // APPn / COM 等は無視
@@ -523,139 +533,257 @@ fn simd_enabled(allow_simd: bool) -> bool {
     };
 }
 
-#[allow(clippy::too_many_arguments)]
-fn decode_scan(
-    data: &[u8],
-    scan_start: usize,
-    width: usize,
-    height: usize,
-    comps_in: &[Component],
-    qt: &[[u16; 64]; 4],
-    dc_tables: &[Option<Huffman>],
-    ac_tables: &[Option<Huffman>],
-    restart_interval: usize,
-    rgba: &mut Vec<u8>,
+/// 並列デコードに切り替える最小画素数。これより小さい画像はスレッド生成の方が高くつく。
+const PAR_MIN_PIXELS: usize = 1 << 19;
+
+/// 並列化の設定。`threads` は呼び出し元を含む本数で、1 以下なら逐次。
+#[derive(Clone, Copy)]
+struct Parallel {
+    min_pixels: usize,
+    threads: usize,
+}
+
+impl Parallel {
+    #[cfg(test)]
+    const OFF: Self = Self {
+        min_pixels: usize::MAX,
+        threads: 1,
+    };
+
+    fn for_host() -> Self {
+        Self {
+            min_pixels: PAR_MIN_PIXELS,
+            threads: worker_threads(),
+        }
+    }
+}
+
+/// 並列に使うスレッド数（呼び出し元を含む）。
+fn worker_threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+    })
+}
+
+/// `jobs` を先頭から順に取り出して `threads` 本（呼び出し元を含む）で処理する。スレッドを作れなくても
+/// 呼び出し元がすべて処理するので、結果は常に完結する。
+fn run_parallel<T: Send>(threads: usize, mut jobs: Vec<T>, work: impl Fn(T) + Sync) {
+    jobs.reverse();
+    let queue = Mutex::new(jobs);
+    let drain = || {
+        loop {
+            let job = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            match job {
+                Some(job) => work(job),
+                None => break,
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            if std::thread::Builder::new().spawn_scoped(s, drain).is_err() {
+                break;
+            }
+        }
+        drain();
+    });
+}
+
+/// コンポーネントごとの出力プレーンへ複数スレッドが書き込むための共有ハンドル。
+/// 各 MCU は 1 つのスレッドだけがデコードし、MCU ごとの 8x8 ブロックの書き込み先は互いに素なので、
+/// 書き込みが重なることはない。
+struct SharedPlanes<'a> {
+    planes: Vec<(*mut u8, usize)>,
+    _borrow: std::marker::PhantomData<&'a mut [Vec<u8>]>,
+}
+
+// SAFETY: 下記 `put_block` の契約（同じ領域へ同時に書かない）を呼び出し側が守る。
+unsafe impl Sync for SharedPlanes<'_> {}
+
+impl<'a> SharedPlanes<'a> {
+    fn new(planes: &'a mut [Vec<u8>]) -> Self {
+        Self {
+            planes: planes
+                .iter_mut()
+                .map(|p| (p.as_mut_ptr(), p.len()))
+                .collect(),
+            _borrow: std::marker::PhantomData,
+        }
+    }
+
+    /// プレーン `ci`（行幅 `plane_w`）の (`ox`, `oy`) を左上とする 8x8 ブロックを書く。
+    ///
+    /// # Safety
+    /// 同じブロック領域へ同時に書く他スレッドがないこと。
+    unsafe fn put_block(&self, ci: usize, plane_w: usize, ox: usize, oy: usize, px: &[u8; 64]) {
+        let (ptr, len) = self.planes[ci];
+        for (y, src) in px.as_chunks::<8>().0.iter().enumerate() {
+            let row = (oy + y) * plane_w + ox;
+            assert!(row + 8 <= len, "ブロックがプレーン範囲外");
+            // SAFETY: 範囲は上で検査済み。書き込みの排他は呼び出し側の契約。
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(row), 8) };
+        }
+    }
+}
+
+/// スキャンデコードに必要な読み取り専用テーブル群。
+struct ScanTables<'a> {
+    qt: &'a [[u16; 64]; 4],
+    dc_tables: &'a [Option<Huffman>],
+    ac_tables: &'a [Option<Huffman>],
+    mcus_x: usize,
     simd: bool,
-) -> Result<(u32, u32)> {
-    ensure!(width > 0 && height > 0, "画像サイズが不正");
-    ensure!(
-        width * height <= MAX_PIXELS,
-        "画像が大きすぎます: {width}x{height}"
-    );
-    let mut comps: Vec<Component> = comps_in.to_vec();
-    let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
-    let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
-    ensure!(
-        (1..=4).contains(&hmax) && (1..=4).contains(&vmax),
-        "サンプリング比が不正"
-    );
+}
 
-    let mcu_w = hmax * 8;
-    let mcu_h = vmax * 8;
-    let mcus_x = width.div_ceil(mcu_w);
-    let mcus_y = height.div_ceil(mcu_h);
-
-    // コンポーネントごとのプレーン（MCU グリッドに切り上げたサイズ）
-    let mut planes: Vec<Vec<u8>> = comps
-        .iter()
-        .map(|c| vec![0u8; (mcus_x * c.h * 8) * (mcus_y * c.v * 8)])
-        .collect();
-
-    let mut br = BitReader::new(data, scan_start);
+/// MCU 番号 `mcus` の範囲をデコードしてプレーンへ書く。`restart_interval > 0` のとき、範囲内の
+/// リスタート境界（`mcu % restart_interval == 0`、範囲先頭を除く）でビットリーダを RST に同期し、
+/// DC 予測値を 0 に戻す。範囲先頭は呼び出し側が DC 予測 0 の `comps` と RST 直後のリーダを渡す。
+fn decode_mcu_range(
+    t: &ScanTables,
+    comps: &mut [Component],
+    br: &mut BitReader,
+    mcus: std::ops::Range<usize>,
+    restart_interval: usize,
+    planes: &SharedPlanes,
+) -> Result<()> {
     let mut block = [0f32; 64];
     let mut pixels = [0u8; 64];
-    let mut mcu_count = 0usize;
     #[cfg(target_arch = "x86_64")]
-    let zigzag = if simd { &ZIGZAG_T } else { &ZIGZAG };
+    let zigzag = if t.simd { &ZIGZAG_T } else { &ZIGZAG };
     #[cfg(not(target_arch = "x86_64"))]
     let zigzag = &ZIGZAG;
 
-    for my in 0..mcus_y {
-        for mx in 0..mcus_x {
-            if restart_interval > 0 && mcu_count > 0 && mcu_count.is_multiple_of(restart_interval) {
-                br.sync_restart()?;
-                for c in comps.iter_mut() {
-                    c.dc_pred = 0;
-                }
+    let first = mcus.start;
+    for mcu in mcus {
+        let (my, mx) = (mcu / t.mcus_x, mcu % t.mcus_x);
+        if restart_interval > 0 && mcu > first && mcu.is_multiple_of(restart_interval) {
+            br.sync_restart()?;
+            for c in comps.iter_mut() {
+                c.dc_pred = 0;
             }
-            mcu_count += 1;
+        }
 
-            for (ci, comp) in comps.iter_mut().enumerate() {
-                let dc = dc_tables[comp.td]
-                    .as_ref()
-                    .context("DC ハフマン表がありません")?;
-                let ac = ac_tables[comp.ta]
-                    .as_ref()
-                    .context("AC ハフマン表がありません")?;
-                let q = &qt[comp.tq];
-                let plane_w = mcus_x * comp.h * 8;
+        for (ci, comp) in comps.iter_mut().enumerate() {
+            let dc = t.dc_tables[comp.td]
+                .as_ref()
+                .context("DC ハフマン表がありません")?;
+            let ac = t.ac_tables[comp.ta]
+                .as_ref()
+                .context("AC ハフマン表がありません")?;
+            let q = &t.qt[comp.tq];
+            let plane_w = t.mcus_x * comp.h * 8;
 
-                for by in 0..comp.v {
-                    for bx in 0..comp.h {
-                        // --- 1 ブロックのデコード ---
-                        block.fill(0.0);
-                        // DC
-                        let t = dc.decode(&mut br)? as u32;
-                        ensure!(t <= 11, "DC カテゴリが不正");
-                        let diff = extend(br.get_bits(t)?, t);
-                        comp.dc_pred = comp.dc_pred.wrapping_add(diff);
-                        block[0] = comp.dc_pred as f32 * q[0] as f32;
-                        // AC
-                        let mut has_ac = false;
-                        let mut k = 1usize;
-                        while k < 64 {
-                            let rs = ac.decode(&mut br)?;
-                            let r = (rs >> 4) as usize;
-                            let s = (rs & 15) as u32;
-                            if s == 0 {
-                                if r == 15 {
-                                    k += 16; // ZRL
-                                    continue;
-                                }
-                                break; // EOB
+            for by in 0..comp.v {
+                for bx in 0..comp.h {
+                    // --- 1 ブロックのデコード ---
+                    block.fill(0.0);
+                    // DC
+                    let cat = dc.decode(br)? as u32;
+                    ensure!(cat <= 11, "DC カテゴリが不正");
+                    let diff = extend(br.get_bits(cat)?, cat);
+                    comp.dc_pred = comp.dc_pred.wrapping_add(diff);
+                    block[0] = comp.dc_pred as f32 * q[0] as f32;
+                    // AC
+                    let mut has_ac = false;
+                    let mut k = 1usize;
+                    while k < 64 {
+                        let rs = ac.decode(br)?;
+                        let r = (rs >> 4) as usize;
+                        let s = (rs & 15) as u32;
+                        if s == 0 {
+                            if r == 15 {
+                                k += 16; // ZRL
+                                continue;
                             }
-                            k += r;
-                            ensure!(k < 64, "AC 係数が範囲外");
-                            let v = extend(br.get_bits(s)?, s);
-                            block[zigzag[k]] = v as f32 * q[k] as f32;
-                            has_ac = true;
-                            k += 1;
+                            break; // EOB
                         }
-                        if has_ac {
-                            idct_block(&block, &mut pixels, simd);
-                        } else {
-                            pixels.fill(dc_only_pixel(block[0]));
-                        }
-                        let ox = (mx * comp.h + bx) * 8;
-                        let oy = (my * comp.v + by) * 8;
-                        for (y, src) in pixels.as_chunks::<8>().0.iter().enumerate() {
-                            let row = (oy + y) * plane_w + ox;
-                            planes[ci][row..row + 8].copy_from_slice(src);
-                        }
+                        k += r;
+                        ensure!(k < 64, "AC 係数が範囲外");
+                        let v = extend(br.get_bits(s)?, s);
+                        block[zigzag[k]] = v as f32 * q[k] as f32;
+                        has_ac = true;
+                        k += 1;
                     }
+                    if has_ac {
+                        idct_block(&block, &mut pixels, t.simd);
+                    } else {
+                        pixels.fill(dc_only_pixel(block[0]));
+                    }
+                    let ox = (mx * comp.h + bx) * 8;
+                    let oy = (my * comp.v + by) * 8;
+                    // SAFETY: この MCU を書くのはこの呼び出しだけ（MCU 範囲は呼び出し間で互いに素）。
+                    unsafe { planes.put_block(ci, plane_w, ox, oy, &pixels) };
                 }
             }
         }
     }
+    Ok(())
+}
 
-    // YCbCr → RGBA（クロマは最近傍アップサンプル）
-    rgba.clear();
-    rgba.resize(width * height * 4, 255);
-    let dst_pixels = rgba.as_chunks_mut::<4>().0;
-    if comps.len() == 1 {
-        let plane_w = mcus_x * comps[0].h * 8;
-        let plane = &planes[0];
-        for y in 0..height {
-            let src_row = &plane[y * plane_w..y * plane_w + width];
-            let dst_row = &mut dst_pixels[y * width..(y + 1) * width];
-            for (dst, &g) in dst_row.iter_mut().zip(src_row) {
-                *dst = [g, g, g, 255];
+/// エントロピー符号化データを事前に走査してリスタート区間 `(開始, 終端)` のバイト範囲を返す。
+/// 各区間は独立にデコードできる（DC 予測は区間先頭で 0）。マーカー数が期待（`segments - 1`）と
+/// 合わない・RST 以外のマーカーが混ざる等、逐次デコードと同じ解釈にできないときは `None`
+/// （呼び出し側は逐次デコードにフォールバックし、従来通りのエラーを返す）。
+fn scan_restart_segments(
+    data: &[u8],
+    scan_start: usize,
+    segments: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let mut out = Vec::with_capacity(segments);
+    let mut seg_start = scan_start;
+    let mut pos = scan_start;
+    while out.len() + 1 < segments {
+        pos += data.get(pos..)?.iter().position(|&b| b == 0xFF)?;
+        match *data.get(pos + 1)? {
+            0x00 => pos += 2,
+            0xD0..=0xD7 => {
+                out.push((seg_start, pos));
+                pos += 2;
+                seg_start = pos;
             }
+            _ => return None,
         }
-    } else {
-        let yw = mcus_x * comps[0].h * 8;
-        let cbw = mcus_x * comps[1].h * 8;
-        let crw = mcus_x * comps[2].h * 8;
+    }
+    out.push((seg_start, data.len()));
+    Some(out)
+}
+
+/// 画素プレーンから RGBA への変換（クロマは最近傍アップサンプル）。行ごとに独立なので行バンドで並列化できる。
+struct Convert<'a> {
+    planes: &'a [Vec<u8>],
+    comps: &'a [Component],
+    hmax: usize,
+    vmax: usize,
+    mcus_x: usize,
+    width: usize,
+    simd: bool,
+}
+
+impl Convert<'_> {
+    /// 画像の `first_row` 行目から `dst.len() / width` 行ぶんを `dst` へ書く。
+    fn rows(&self, first_row: usize, dst: &mut [[u8; 4]]) {
+        let (comps, planes, width) = (self.comps, self.planes, self.width);
+        let (hmax, vmax, simd) = (self.hmax, self.vmax, self.simd);
+        let rows = dst.len() / width;
+        if comps.len() == 1 {
+            let plane_w = self.mcus_x * comps[0].h * 8;
+            let plane = &planes[0];
+            for r in 0..rows {
+                let y = first_row + r;
+                let src_row = &plane[y * plane_w..y * plane_w + width];
+                let dst_row = &mut dst[r * width..(r + 1) * width];
+                for (d, &g) in dst_row.iter_mut().zip(src_row) {
+                    *d = [g, g, g, 255];
+                }
+            }
+            return;
+        }
+        let yw = self.mcus_x * comps[0].h * 8;
+        let cbw = self.mcus_x * comps[1].h * 8;
+        let crw = self.mcus_x * comps[2].h * 8;
         let p_y = &planes[0];
         let p_cb = &planes[1];
         let p_cr = &planes[2];
@@ -673,43 +801,200 @@ fn decode_scan(
             && comps[1].v == 1
             && comps[2].h == 1
             && comps[2].v == 1;
-        if is_444 {
-            for py in 0..height {
+        for r in 0..rows {
+            let py = first_row + r;
+            let dst_row = &mut dst[r * width..(r + 1) * width];
+            if is_444 {
                 let y_row = &p_y[py * yw..py * yw + width];
                 let cb_row = &p_cb[py * cbw..py * cbw + width];
                 let cr_row = &p_cr[py * crw..py * crw + width];
-                let dst_row = &mut dst_pixels[py * width..(py + 1) * width];
                 convert_row(y_row, cb_row, cr_row, dst_row, false, simd);
-            }
-        } else if is_420 {
-            for py in 0..height {
+            } else if is_420 {
                 let y_row = &p_y[py * yw..py * yw + width];
                 let cy = py >> 1;
                 let cb_row = &p_cb[cy * cbw..];
                 let cr_row = &p_cr[cy * crw..];
-                let dst_row = &mut dst_pixels[py * width..(py + 1) * width];
                 convert_row(y_row, cb_row, cr_row, dst_row, true, simd);
-            }
-        } else {
-            for py in 0..height {
+            } else {
                 let ly = py * comps[0].v / vmax;
                 let cy = py * comps[1].v / vmax;
                 let cy2 = py * comps[2].v / vmax;
                 let y_row = &p_y[ly * yw..];
                 let cb_row = &p_cb[cy * cbw..];
                 let cr_row = &p_cr[cy2 * crw..];
-                let dst_row = &mut dst_pixels[py * width..(py + 1) * width];
-                for (px, dst) in dst_row.iter_mut().enumerate() {
+                for (px, d) in dst_row.iter_mut().enumerate() {
                     let lx = px * comps[0].h / hmax;
                     let cx = px * comps[1].h / hmax;
                     let cx2 = px * comps[2].h / hmax;
-                    *dst = ycbcr_to_rgba(y_row[lx], cb_row[cx], cr_row[cx2]);
+                    *d = ycbcr_to_rgba(y_row[lx], cb_row[cx], cr_row[cx2]);
                 }
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_scan(
+    data: &[u8],
+    scan_start: usize,
+    width: usize,
+    height: usize,
+    comps_in: &[Component],
+    qt: &[[u16; 64]; 4],
+    dc_tables: &[Option<Huffman>],
+    ac_tables: &[Option<Huffman>],
+    restart_interval: usize,
+    rgba: &mut Vec<u8>,
+    simd: bool,
+    par: Parallel,
+) -> Result<(u32, u32)> {
+    ensure!(width > 0 && height > 0, "画像サイズが不正");
+    ensure!(
+        width * height <= MAX_PIXELS,
+        "画像が大きすぎます: {width}x{height}"
+    );
+    let comps: Vec<Component> = comps_in.to_vec();
+    let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
+    let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
+    ensure!(
+        (1..=4).contains(&hmax) && (1..=4).contains(&vmax),
+        "サンプリング比が不正"
+    );
+
+    let mcu_w = hmax * 8;
+    let mcu_h = vmax * 8;
+    let mcus_x = width.div_ceil(mcu_w);
+    let mcus_y = height.div_ceil(mcu_h);
+    let total_mcus = mcus_x * mcus_y;
+    let threads = if width * height >= par.min_pixels {
+        par.threads
+    } else {
+        1
+    };
+
+    // コンポーネントごとのプレーン（MCU グリッドに切り上げたサイズ）
+    let mut planes: Vec<Vec<u8>> = comps
+        .iter()
+        .map(|c| vec![0u8; (mcus_x * c.h * 8) * (mcus_y * c.v * 8)])
+        .collect();
+
+    let tables = ScanTables {
+        qt,
+        dc_tables,
+        ac_tables,
+        mcus_x,
+        simd,
+    };
+    {
+        let shared = SharedPlanes::new(&mut planes);
+        // リスタート間隔つきで十分大きい画像は、区間ごとに並列デコードする。
+        let segments = (threads > 1 && restart_interval > 0 && total_mcus > restart_interval)
+            .then(|| scan_restart_segments(data, scan_start, total_mcus.div_ceil(restart_interval)))
+            .flatten();
+        if let Some(segments) = segments {
+            decode_segments_parallel(
+                data,
+                &segments,
+                &tables,
+                &comps,
+                restart_interval,
+                total_mcus,
+                &shared,
+                threads,
+            )?;
+        } else {
+            let mut comps = comps.clone();
+            let mut br = BitReader::new(data, scan_start);
+            decode_mcu_range(
+                &tables,
+                &mut comps,
+                &mut br,
+                0..total_mcus,
+                restart_interval,
+                &shared,
+            )?;
+        }
+    }
+
+    // YCbCr → RGBA（クロマは最近傍アップサンプル）
+    rgba.clear();
+    rgba.resize(width * height * 4, 255);
+    let dst_pixels = rgba.as_chunks_mut::<4>().0;
+    let convert = Convert {
+        planes: &planes,
+        comps: &comps,
+        hmax,
+        vmax,
+        mcus_x,
+        width,
+        simd,
+    };
+    if threads > 1 {
+        let rows_per_band = height.div_ceil(threads * 2).max(8);
+        let bands: Vec<(usize, &mut [[u8; 4]])> = dst_pixels
+            .chunks_mut(rows_per_band * width)
+            .enumerate()
+            .map(|(i, band)| (i * rows_per_band, band))
+            .collect();
+        run_parallel(threads, bands, |(first_row, band)| {
+            convert.rows(first_row, band)
+        });
+    } else {
+        convert.rows(0, dst_pixels);
+    }
 
     Ok((width as u32, height as u32))
+}
+
+/// リスタート区間を複数スレッドでデコードする。区間 `i` は MCU `i * ri ..` から始まり、
+/// DC 予測 0・RST 直後のビットリーダで独立にデコードできる。失敗は区間番号が最小のものを返す
+/// （区間は昇順に取り出されるので、逐次デコードが最初に報告するエラーと一致する）。
+#[allow(clippy::too_many_arguments)]
+fn decode_segments_parallel(
+    data: &[u8],
+    segments: &[(usize, usize)],
+    tables: &ScanTables,
+    comps: &[Component],
+    restart_interval: usize,
+    total_mcus: usize,
+    planes: &SharedPlanes,
+    threads: usize,
+) -> Result<()> {
+    let per_job = segments.len().div_ceil(threads * 4).max(1);
+    let jobs: Vec<std::ops::Range<usize>> = (0..segments.len())
+        .step_by(per_job)
+        .map(|s| s..(s + per_job).min(segments.len()))
+        .collect();
+    let first_error: Mutex<Option<(usize, anyhow::Error)>> = Mutex::new(None);
+    // 記録済みの最小失敗区間番号。これより小さい区間は他スレッドの先行失敗で打ち切らない
+    // （逐次デコードが最初に報告するエラーと常に一致させるため）。
+    let failed_seg = AtomicUsize::new(usize::MAX);
+    run_parallel(threads, jobs, |job| {
+        if job.start >= failed_seg.load(Ordering::Relaxed) {
+            return;
+        }
+        for s in job {
+            if s >= failed_seg.load(Ordering::Relaxed) {
+                return;
+            }
+            let (start, end) = segments[s];
+            let mut comps = comps.to_vec();
+            let mut br = BitReader::new(&data[start..end], 0);
+            let mcus = s * restart_interval..((s + 1) * restart_interval).min(total_mcus);
+            if let Err(e) = decode_mcu_range(tables, &mut comps, &mut br, mcus, 0, planes) {
+                let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_none_or(|(i, _)| s < *i) {
+                    *slot = Some((s, e));
+                }
+                failed_seg.fetch_min(s, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    match first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// AC を含む係数ブロックの逆 DCT + レベルシフト。`simd` のとき `block` は転置配置（`ZIGZAG_T`）。
@@ -1280,10 +1565,409 @@ mod tests {
         for (i, jpg) in cases.iter().enumerate() {
             let mut fast = Vec::new();
             let mut slow = Vec::new();
-            let a = decode_into_impl(jpg, &mut fast, true).unwrap();
-            let b = decode_into_impl(jpg, &mut slow, false).unwrap();
+            let a = decode_into_impl(jpg, &mut fast, true, Parallel::OFF).unwrap();
+            let b = decode_into_impl(jpg, &mut slow, false, Parallel::OFF).unwrap();
             assert_eq!(a, b, "case={i}");
             assert!(fast == slow, "case={i}: RGBA が一致しない");
+        }
+    }
+    // --- リスタート区間の並列デコード ---
+
+    const PAR4: Parallel = Parallel {
+        min_pixels: 0,
+        threads: 4,
+    };
+
+    fn synth(
+        width: u32,
+        height: u32,
+        luma_sampling: (u8, u8),
+        restart_interval: u16,
+        gray: bool,
+    ) -> Vec<u8> {
+        synth_jpeg::synth_jpeg(&synth_jpeg::SynthSpec {
+            width,
+            height,
+            luma_sampling,
+            restart_interval,
+            seed: 7 + width as u64 * 31 + height as u64,
+            ac_per_block: 5,
+            gray,
+        })
+    }
+
+    /// 逐次と並列の結果（成功ならピクセル、失敗ならメッセージ）。
+    fn outcome(jpg: &[u8], par: Parallel) -> std::result::Result<(u32, u32, Vec<u8>), String> {
+        let mut rgba = Vec::new();
+        decode_into_impl(jpg, &mut rgba, true, par)
+            .map(|(w, h)| (w, h, rgba))
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn parallel_restart_decode_matches_sequential_bit_for_bit() {
+        let mut checked = 0;
+        for sampling in [(1u8, 1u8), (2, 2), (2, 1), (1, 2)] {
+            for gray in [false, true] {
+                for (w, h) in [(8u32, 8u32), (40, 24), (129, 67), (300, 200)] {
+                    let mcus_x = (w as usize).div_ceil(8 * sampling.0 as usize);
+                    for ri in [1usize, 2, 3, 7, mcus_x, mcus_x + 1, 1000] {
+                        let jpg = synth(w, h, sampling, ri as u16, gray);
+                        let seq = outcome(&jpg, Parallel::OFF).expect("sequential decode");
+                        assert_eq!(
+                            outcome(&jpg, PAR4).as_ref(),
+                            Ok(&seq),
+                            "{sampling:?} gray={gray} {w}x{h} ri={ri}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 200);
+    }
+
+    #[test]
+    fn restart_markers_split_into_one_segment_per_interval() {
+        let jpg = synth(129, 67, (1, 1), 5, false);
+        let sos = marker_pos(&jpg, 0xDA);
+        let scan_start = sos + 2 + u16::from_be_bytes([jpg[sos + 2], jpg[sos + 3]]) as usize;
+        let total_mcus = 17usize * 9;
+        let segs = scan_restart_segments(&jpg, scan_start, total_mcus.div_ceil(5)).unwrap();
+        assert_eq!(segs.len(), 31);
+        assert_eq!(segs[0].0, scan_start);
+        assert_eq!(segs.last().unwrap().1, jpg.len());
+        for pair in segs.windows(2) {
+            assert_eq!(
+                pair[1].0,
+                pair[0].1 + 2,
+                "区間は RST の 2 バイトだけ空けて連なる"
+            );
+        }
+        // 期待より RST が少ない / 多い解釈は拒否する。
+        assert!(scan_restart_segments(&jpg, scan_start, 100).is_none());
+        assert_eq!(scan_restart_segments(&jpg, scan_start, 1).unwrap().len(), 1);
+    }
+
+    /// 壊れた入力では並列も逐次と同じ結果（同じエラー）になり、panic しない。
+    fn assert_same_outcome(jpg: &[u8], what: &str) {
+        assert_eq!(
+            outcome(jpg, PAR4),
+            outcome(jpg, Parallel::OFF),
+            "逐次と並列で結果が違う: {what}"
+        );
+    }
+
+    #[test]
+    fn missing_or_foreign_restart_markers_fail_like_the_sequential_decoder() {
+        let jpg = synth(160, 96, (1, 1), 5, false);
+        let sos = marker_pos(&jpg, 0xDA);
+        let scan_start = sos + 2 + u16::from_be_bytes([jpg[sos + 2], jpg[sos + 3]]) as usize;
+        let rsts: Vec<usize> = (scan_start..jpg.len() - 1)
+            .filter(|&i| jpg[i] == 0xFF && (0xD0..=0xD7).contains(&jpg[i + 1]))
+            .collect();
+        assert!(rsts.len() > 10);
+
+        // RST を 1 つ欠落させる（以降の区間がずれる）。
+        for &at in &[rsts[0], rsts[rsts.len() / 2], *rsts.last().unwrap()] {
+            let mut broken = jpg.clone();
+            broken.drain(at..at + 2);
+            assert_same_outcome(&broken, "RST 欠落");
+        }
+        // RST を別マーカー (APP0 / EOI / FF 詰め) に置き換える。
+        for replacement in [0xE0u8, 0xD9, 0xFF, 0xC4] {
+            let mut broken = jpg.clone();
+            broken[rsts[3] + 1] = replacement;
+            assert_same_outcome(&broken, "RST を別マーカーに置換");
+        }
+        // 区間が RST の個数より大きい / 小さい DRI。
+        let dri = marker_pos(&jpg, 0xDD);
+        for interval in [1u16, 4, 6, 40, 0xFFFF] {
+            let mut broken = jpg.clone();
+            broken[dri + 4..dri + 6].copy_from_slice(&interval.to_be_bytes());
+            assert_same_outcome(&broken, "DRI 値の食い違い");
+        }
+    }
+
+    #[test]
+    fn truncated_restart_streams_fail_like_the_sequential_decoder() {
+        for sampling in [(1u8, 1u8), (2, 2)] {
+            let jpg = synth(96, 64, sampling, 3, false);
+            let sos = marker_pos(&jpg, 0xDA);
+            let scan_start = sos + 2 + u16::from_be_bytes([jpg[sos + 2], jpg[sos + 3]]) as usize;
+            for len in (scan_start..jpg.len()).step_by(7) {
+                assert_same_outcome(&jpg[..len], &format!("{sampling:?} 切り詰め {len}"));
+            }
+        }
+    }
+
+    #[test]
+    fn corrupted_restart_streams_never_panic_and_match_sequential() {
+        let jpg = synth(112, 80, (2, 2), 4, false);
+        let sos = marker_pos(&jpg, 0xDA);
+        let scan_start = sos + 2 + u16::from_be_bytes([jpg[sos + 2], jpg[sos + 3]]) as usize;
+        let mut seed = 99u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for round in 0..300 {
+            let mut broken = jpg.clone();
+            for _ in 0..1 + next() % 4 {
+                let at = scan_start + next() % (broken.len() - scan_start);
+                broken[at] = next() as u8;
+            }
+            assert_same_outcome(&broken, &format!("ランダム破損 {round}"));
+        }
+    }
+
+    #[test]
+    fn restart_interval_covering_the_whole_image_stays_sequential() {
+        let jpg = synth(64, 64, (1, 1), 4096, false);
+        assert_eq!(
+            outcome(&jpg, PAR4).unwrap(),
+            outcome(&jpg, Parallel::OFF).unwrap()
+        );
+    }
+
+    #[test]
+    fn multiple_corrupted_segments_always_report_the_earliest_error() {
+        // 64 区間（各 12 MCU）を作り、先頭ジョブ末尾 (s=3) と後続ジョブ先頭群 (s=4..64) に
+        // 別種のエラーを仕込む。後続スレッドが先に失敗しても s=3 のエラーを落とさないこと。
+        let jpg = synth(256, 192, (1, 1), 12, false);
+        let sos = marker_pos(&jpg, 0xDA);
+        let scan_start = sos + 2 + u16::from_be_bytes([jpg[sos + 2], jpg[sos + 3]]) as usize;
+        let segs = scan_restart_segments(&jpg, scan_start, 64).unwrap();
+        assert_eq!(segs.len(), 64);
+
+        // synth_jpeg のハフマン表に対する 2 種類の即発エラー（0xFF を含まないバイト列）:
+        // - invalid_dc: 4bit 未定義 DC 符号 (1111)
+        // - ac_overflow: DC=0 (0000) + ZRL×3 (k=49) + run=15/size=1 (k=64 で範囲外)
+        let invalid_dc: &[u8] = &[0xF0, 0x00];
+        let ac_overflow: &[u8] = &[0x00, 0x10, 0x10, 0x19, 0x80];
+
+        let patch = |base: &[u8], targets: &[(usize, &[u8])]| {
+            let mut buf = base.to_vec();
+            for &(seg_idx, payload) in targets {
+                let (start, end) = segs[seg_idx];
+                assert!(end - start >= payload.len());
+                buf[start..start + payload.len()].copy_from_slice(payload);
+            }
+            buf
+        };
+
+        let only_ac = patch(&jpg, &[(3, ac_overflow)]);
+        let only_dc = patch(&jpg, &[(4, invalid_dc)]);
+        let err_ac = outcome(&only_ac, Parallel::OFF).unwrap_err();
+        let err_dc = outcome(&only_dc, Parallel::OFF).unwrap_err();
+        assert_ne!(err_ac, err_dc, "2 つの破損種別は別エラーになる前提");
+
+        let par8 = Parallel {
+            min_pixels: 0,
+            threads: 8,
+        };
+        for (low_payload, high_payload, expected) in [
+            (ac_overflow, invalid_dc, &err_ac),
+            (invalid_dc, ac_overflow, &err_dc),
+        ] {
+            let mut targets = vec![(3usize, low_payload)];
+            for s in 4..segs.len() {
+                targets.push((s, high_payload));
+            }
+            let both = patch(&jpg, &targets);
+            assert_eq!(outcome(&both, Parallel::OFF).as_ref(), Err(expected));
+            for round in 0..40 {
+                assert_eq!(
+                    outcome(&both, PAR4).as_ref(),
+                    Err(expected),
+                    "PAR4 round={round}"
+                );
+                assert_eq!(
+                    outcome(&both, par8).as_ref(),
+                    Err(expected),
+                    "PAR8 round={round}"
+                );
+            }
+        }
+    }
+
+    mod synth_jpeg {
+        pub struct SynthSpec {
+            pub width: u32,
+            pub height: u32,
+            pub luma_sampling: (u8, u8),
+            pub restart_interval: u16,
+            pub seed: u64,
+            pub ac_per_block: u32,
+            pub gray: bool,
+        }
+
+        struct Lcg(u64);
+
+        impl Lcg {
+            fn next(&mut self) -> u32 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (self.0 >> 33) as u32
+            }
+        }
+
+        struct BitWriter {
+            out: Vec<u8>,
+            acc: u32,
+            nbits: u32,
+        }
+
+        impl BitWriter {
+            fn put(&mut self, value: u32, n: u32) {
+                if n == 0 {
+                    return;
+                }
+                self.acc = (self.acc << n) | (value & ((1u32 << n) - 1));
+                self.nbits += n;
+                while self.nbits >= 8 {
+                    let b = (self.acc >> (self.nbits - 8)) as u8;
+                    self.out.push(b);
+                    if b == 0xFF {
+                        self.out.push(0x00);
+                    }
+                    self.nbits -= 8;
+                }
+            }
+
+            fn flush_with_ones(&mut self) {
+                if self.nbits > 0 {
+                    let pad = 8 - self.nbits;
+                    self.put((1 << pad) - 1, pad);
+                }
+                self.acc = 0;
+                self.nbits = 0;
+            }
+        }
+
+        fn category(v: i32) -> u32 {
+            32 - v.unsigned_abs().leading_zeros()
+        }
+
+        fn amplitude_bits(v: i32, n: u32) -> u32 {
+            if v >= 0 {
+                v as u32
+            } else {
+                (v - 1) as u32 & ((1 << n) - 1)
+            }
+        }
+
+        fn segment(out: &mut Vec<u8>, marker: u8, body: &[u8]) {
+            out.extend_from_slice(&[0xFF, marker]);
+            out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(body);
+        }
+
+        pub fn synth_jpeg(spec: &SynthSpec) -> Vec<u8> {
+            let (lh, lv) = (spec.luma_sampling.0 as usize, spec.luma_sampling.1 as usize);
+            let ncomp = if spec.gray { 1 } else { 3 };
+            let (hmax, vmax) = (lh, lv);
+            let mcus_x = (spec.width as usize).div_ceil(hmax * 8);
+            let mcus_y = (spec.height as usize).div_ceil(vmax * 8);
+
+            let mut out = vec![0xFF, 0xD8];
+            let mut dqt = vec![0u8];
+            dqt.extend((0..64).map(|i| 2 + (i / 8) as u8));
+            segment(&mut out, 0xDB, &dqt);
+
+            let mut sof = vec![8u8];
+            sof.extend_from_slice(&(spec.height as u16).to_be_bytes());
+            sof.extend_from_slice(&(spec.width as u16).to_be_bytes());
+            sof.push(ncomp as u8);
+            for c in 0..ncomp {
+                let (h, v) = if c == 0 { (lh as u8, lv as u8) } else { (1, 1) };
+                sof.extend_from_slice(&[c as u8 + 1, (h << 4) | v, 0]);
+            }
+            segment(&mut out, 0xC0, &sof);
+
+            let mut dht = vec![0x00u8];
+            let mut counts = [0u8; 16];
+            counts[3] = 12;
+            dht.extend_from_slice(&counts);
+            dht.extend(0..12u8);
+            let ac_symbols: Vec<u8> = [0x00u8, 0xF0]
+                .into_iter()
+                .chain((0..16u8).flat_map(|r| (1..=10u8).map(move |s| (r << 4) | s)))
+                .collect();
+            dht.push(0x10);
+            let mut counts = [0u8; 16];
+            counts[7] = ac_symbols.len() as u8;
+            dht.extend_from_slice(&counts);
+            dht.extend_from_slice(&ac_symbols);
+            segment(&mut out, 0xC4, &dht);
+            let ac_code = |sym: u8| ac_symbols.iter().position(|&s| s == sym).unwrap() as u32;
+
+            if spec.restart_interval > 0 {
+                segment(&mut out, 0xDD, &spec.restart_interval.to_be_bytes());
+            }
+
+            let mut sos = vec![ncomp as u8];
+            for c in 0..ncomp {
+                sos.extend_from_slice(&[c as u8 + 1, 0x00]);
+            }
+            sos.extend_from_slice(&[0, 63, 0]);
+            segment(&mut out, 0xDA, &sos);
+
+            let mut rng = Lcg(spec.seed);
+            let mut bw = BitWriter {
+                out,
+                acc: 0,
+                nbits: 0,
+            };
+            let mut pred = [0i32; 3];
+            let mut rst = 0u8;
+            for mcu_count in 0..mcus_x * mcus_y {
+                if spec.restart_interval > 0
+                    && mcu_count > 0
+                    && mcu_count.is_multiple_of(spec.restart_interval as usize)
+                {
+                    bw.flush_with_ones();
+                    bw.out.extend_from_slice(&[0xFF, 0xD0 + (rst & 7)]);
+                    rst = rst.wrapping_add(1);
+                    pred = [0; 3];
+                }
+                for (c, dc_pred) in pred.iter_mut().enumerate().take(ncomp) {
+                    let blocks = if c == 0 { lh * lv } else { 1 };
+                    for _ in 0..blocks {
+                        let diff = (rng.next() % 61) as i32 - 30 - *dc_pred / 16;
+                        let cat = category(diff);
+                        bw.put(cat, 4);
+                        bw.put(amplitude_bits(diff, cat), cat);
+                        *dc_pred += diff;
+
+                        let mut k = 1usize;
+                        let n_ac = spec.ac_per_block / 2 + rng.next() % (spec.ac_per_block + 1);
+                        for _ in 0..n_ac {
+                            let run = (rng.next() % 4) as usize;
+                            if k + run >= 64 {
+                                break;
+                            }
+                            let size = 1 + rng.next() % 4;
+                            let mag = 1 + (rng.next() % ((1 << size) - 1)) as i32;
+                            let mag = mag.max(1 << (size - 1));
+                            let v = if rng.next() & 1 == 0 { mag } else { -mag };
+                            bw.put(ac_code(((run as u8) << 4) | size as u8), 8);
+                            bw.put(amplitude_bits(v, size), size);
+                            k += run + 1;
+                        }
+                        if k < 64 {
+                            bw.put(ac_code(0x00), 8);
+                        }
+                    }
+                }
+            }
+            bw.flush_with_ones();
+            bw.out.extend_from_slice(&[0xFF, 0xD9]);
+            bw.out
         }
     }
 }

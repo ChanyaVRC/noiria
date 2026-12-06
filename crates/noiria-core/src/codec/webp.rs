@@ -33,23 +33,26 @@ pub fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     let buf_len = decoder
         .output_buffer_size()
         .context("WebP 画像サイズが不正です")?;
-    let mut buf = vec![0u8; buf_len];
+    let pixels = width as usize * height as usize;
+    if has_alpha {
+        let mut rgba = vec![0u8; buf_len];
+        decoder
+            .read_image(&mut rgba)
+            .context("WebP のデコードに失敗しました")?;
+        return Ok((width, height, rgba));
+    }
+    // has_alpha() が false のとき read_image は RGB8 (3 バイト/px) を返す。RGBA8 の確保先頭へ
+    // 読んでから、後ろの画素から順に 4 バイト/px へ広げる（別バッファへの詰め直しをしない）。
+    ensure!(buf_len == pixels * 3, "WebP 画像サイズが不正です");
+    let mut rgba = vec![0u8; pixels * 4];
     decoder
-        .read_image(&mut buf)
+        .read_image(&mut rgba[..buf_len])
         .context("WebP のデコードに失敗しました")?;
-
-    let rgba = if has_alpha {
-        buf
-    } else {
-        // has_alpha() が false のとき read_image は RGB8 (3 バイト/px) を返すため、
-        // 不透明 (alpha=255) の RGBA8 へ詰め直す。
-        let mut out = Vec::with_capacity(width as usize * height as usize * 4);
-        for px in buf.as_chunks::<3>().0 {
-            out.extend_from_slice(px);
-            out.push(255);
-        }
-        out
-    };
+    for i in (0..pixels).rev() {
+        // 4 バイト書き込み先は、まだ読んでいない 3 バイト入力 (j < i) より常に後ろ。
+        let px = [rgba[i * 3], rgba[i * 3 + 1], rgba[i * 3 + 2], 255];
+        rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
+    }
     Ok((width, height, rgba))
 }
 
@@ -133,6 +136,27 @@ mod tests {
     #[test]
     fn encode_rejects_mismatched_buffer_len() {
         assert!(encode_lossless(2, 2, &[0u8; 4]).is_err());
+    }
+
+    #[test]
+    fn decode_rgb8_without_alpha_expands_in_place_bit_exact() {
+        let (w, h) = (37u32, 29u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        let mut want = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = ((x * 7) as u8, (y * 9) as u8, ((x ^ y) * 13) as u8);
+                rgb.extend_from_slice(&[r, g, b]);
+                want.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        let mut webp = Vec::new();
+        WebPEncoder::new(&mut webp)
+            .encode(&rgb, w, h, ColorType::Rgb8)
+            .unwrap();
+        let (dw, dh, decoded) = decode_rgba(&webp).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(decoded, want);
     }
 
     #[test]

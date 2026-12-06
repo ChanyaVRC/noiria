@@ -8,11 +8,11 @@
 //! タイムスタンプ内の上書きでも古い絵を出さない）。
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use noiria_core::assets::GameDir;
@@ -163,12 +163,21 @@ pub(crate) struct SizedPathKey {
 
 pub(crate) const IMAGE_CACHE_MAX_BYTES: usize = 64 << 20;
 
+/// 画像の先読み依頼 1 回で受け付ける最大枚数と、デコード待ちとして溜められる最大枚数。
+const MAX_IMAGES_PER_HINT: usize = 8;
+const MAX_QUEUED_IMAGES: usize = 32;
+
 pub(crate) struct UiCaches {
     pub(crate) panels: PixmapLru<PanelKey>,
     pub(crate) thumbs: PixmapLru<ThumbKey>,
     pub(crate) scaled: PixmapLru<SizedPathKey>,
     pub(crate) images: PixmapLru<Box<str>>,
     pub(crate) rules: RuleLru,
+    /// 先読みワーカーが依頼を受けて待機中のパス（重複依頼の抑止用）。
+    queued: HashSet<Box<str>>,
+    /// 先読みワーカーがデコード中の画像パス。表示側は同じ画像を二重にデコードせず完了を待つ。
+    decoding: HashSet<Box<str>>,
+    decoded: Arc<Condvar>,
 }
 
 impl UiCaches {
@@ -179,6 +188,9 @@ impl UiCaches {
             scaled: PixmapLru::new(24 << 20),
             images: PixmapLru::new(IMAGE_CACHE_MAX_BYTES),
             rules: RuleLru::new(16 << 20),
+            queued: HashSet::new(),
+            decoding: HashSet::new(),
+            decoded: Arc::new(Condvar::new()),
         }
     }
 
@@ -248,21 +260,75 @@ pub(crate) fn load_thumb_cached(
     Ok(pixmap)
 }
 
-/// ゲーム資産の画像をデコードして返す（キャッシュにあれば `Arc<Pixmap>` を共有）。
+/// ゲーム資産の画像をデコードして返す（キャッシュにあれば `Arc<Pixmap>` を共有）。先読みワーカーが
+/// 同じ画像をデコード中なら、二重にデコードせず完了を待つ（待つ長さは自分でデコードする場合以下）。
 pub(crate) fn load_image_cached(
     cache: &Mutex<UiCaches>,
     game_dir: &GameDir,
     path: &str,
 ) -> Result<Arc<Pixmap>, String> {
-    if let Some(p) = cache.lock_unpoisoned().images.get(path) {
-        return Ok(p);
+    let mut guard = cache.lock_unpoisoned();
+    loop {
+        if let Some(p) = guard.images.get(path) {
+            return Ok(p);
+        }
+        if !guard.decoding.contains(path) {
+            break;
+        }
+        let decoded = guard.decoded.clone();
+        guard = decoded
+            .wait(guard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
+    drop(guard);
     let pixmap = Arc::new(load_image_checked(game_dir, path)?);
     cache
         .lock_unpoisoned()
         .images
         .insert(path.into(), pixmap.clone());
     Ok(pixmap)
+}
+
+/// 先読みワーカーによるデコード中の印。drop で外して待機中の表示側を起こす（失敗・panic でも必ず外れる）。
+struct DecodingMark<'a> {
+    cache: &'a Mutex<UiCaches>,
+    path: &'a str,
+}
+
+impl<'a> DecodingMark<'a> {
+    /// すでにキャッシュにある・他でデコード中なら `None`。
+    fn begin(cache: &'a Mutex<UiCaches>, path: &'a str) -> Option<Self> {
+        let mut guard = cache.lock_unpoisoned();
+        if guard.images.get(path).is_some() || !guard.decoding.insert(path.into()) {
+            return None;
+        }
+        Some(Self { cache, path })
+    }
+}
+
+impl Drop for DecodingMark<'_> {
+    fn drop(&mut self) {
+        let decoded = {
+            let mut guard = self.cache.lock_unpoisoned();
+            guard.decoding.remove(self.path);
+            guard.decoded.clone()
+        };
+        decoded.notify_all();
+    }
+}
+
+/// 先読みの 1 枚。デコードして `images` キャッシュへ入れ、入れたバイト数を返す（失敗・既出は 0）。
+fn prefetch_image(cache: &Mutex<UiCaches>, game_dir: &GameDir, path: &str) -> usize {
+    let Some(_mark) = DecodingMark::begin(cache, path) else {
+        return 0;
+    };
+    let Ok(pixmap) = load_image_checked(game_dir, path) else {
+        return 0;
+    };
+    let pixmap = Arc::new(pixmap);
+    let bytes = pixmap.data.len();
+    cache.lock_unpoisoned().images.insert(path.into(), pixmap);
+    bytes
 }
 
 /// ゲーム資産の画像を w x h へ面積平均で縮めて返す（キャッシュにあればそれを共有）。
@@ -331,6 +397,7 @@ pub(crate) fn load_rule_cached(
 }
 
 enum Job {
+    Images { paths: Vec<String> },
     Scaled { paths: Vec<String>, w: u32, h: u32 },
     Thumbs { w: u32, h: u32 },
 }
@@ -371,6 +438,34 @@ impl Prefetcher {
         let capacity = self.cache.lock_unpoisoned().scaled_capacity(w, h);
         paths.truncate(capacity);
         self.submit(Job::Scaled { paths, w, h });
+    }
+
+    /// 次に表示される画像（ゲーム資産の相対パス）を別スレッドでデコードして `images` キャッシュへ
+    /// 入れておく。実表示の `load_image_cached` がほぼ待たずに当たる。キャッシュ済み・依頼済みのパスは
+    /// 飛ばし、1 回の依頼・待機中の総数には上限を設ける（古いヒントで本来の読込を遅らせない）。
+    pub(crate) fn images(&self, paths: Vec<String>) {
+        let accepted: Vec<String> = {
+            let mut guard = self.cache.lock_unpoisoned();
+            let mut out = Vec::new();
+            for p in paths {
+                if out.len() >= MAX_IMAGES_PER_HINT || guard.queued.len() >= MAX_QUEUED_IMAGES {
+                    break;
+                }
+                if p.is_empty()
+                    || guard.images.get(p.as_str()).is_some()
+                    || guard.decoding.contains(p.as_str())
+                {
+                    continue;
+                }
+                if guard.queued.insert(p.as_str().into()) {
+                    out.push(p);
+                }
+            }
+            out
+        };
+        if !accepted.is_empty() {
+            self.submit(Job::Images { paths: accepted });
+        }
     }
 
     /// 一覧に出るスロット（`auto` / `quick` / `saveN`）の PNG を先読みする。
@@ -432,6 +527,16 @@ fn run_job(
     job: Job,
 ) {
     match job {
+        Job::Images { paths } => {
+            let mut budget = IMAGE_CACHE_MAX_BYTES / 2;
+            for p in paths {
+                cache.lock_unpoisoned().queued.remove(p.as_str());
+                if stop.load(Ordering::Relaxed) || budget == 0 {
+                    continue;
+                }
+                budget = budget.saturating_sub(prefetch_image(cache, game_dir, &p));
+            }
+        }
         Job::Scaled { paths, w, h } => {
             for p in paths {
                 if stop.load(Ordering::Relaxed) {
@@ -647,6 +752,178 @@ mod tests {
         assert!(guard.images.get("img/0.png").is_some());
         assert!(guard.images.get("img/2.png").is_some());
         drop(guard);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    fn img_paths(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("img/{i}.png")).collect()
+    }
+
+    fn images_cached(cache: &Mutex<UiCaches>) -> usize {
+        cache.lock_unpoisoned().images.len()
+    }
+
+    /// 先読みした画像は画像キャッシュに入り、元ファイルが消えても表示側の読込が共有 Arc で当たる。
+    #[test]
+    fn prefetched_images_are_cache_hits_for_the_real_load() {
+        let (game_dir, dir) = prefetch_game("prefetch-images-hit", 3);
+        let cache = Arc::new(Mutex::new(UiCaches::new()));
+        let pf = Prefetcher::new(
+            cache.clone(),
+            game_dir.clone(),
+            "noiria-prefetch-images-hit".into(),
+        );
+        pf.images(img_paths(3));
+        assert!(wait_until(std::time::Duration::from_secs(10), || {
+            images_cached(&cache) == 3
+        }));
+        for i in 0..3 {
+            std::fs::remove_file(dir.join(format!("img/{i}.png"))).unwrap();
+        }
+        let first = load_image_cached(&cache, &game_dir, "img/1.png").unwrap();
+        let second = load_image_cached(&cache, &game_dir, "img/1.png").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!((first.width, first.height), (8, 8));
+        assert_eq!(&first.data[..4], &[10, 20, 30, 255]);
+        drop(pf);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 先読みの結果は、先読みなしで読んだ結果と画素まで同じ（表示結果を変えない）。
+    #[test]
+    fn prefetched_pixmap_equals_a_cold_decode() {
+        let (game_dir, dir) = prefetch_game("prefetch-images-equal", 2);
+        let cold = load_image_cached(&Mutex::new(UiCaches::new()), &game_dir, "img/0.png").unwrap();
+        let cache = Arc::new(Mutex::new(UiCaches::new()));
+        let pf = Prefetcher::new(
+            cache.clone(),
+            game_dir.clone(),
+            "noiria-prefetch-images-equal".into(),
+        );
+        pf.images(img_paths(2));
+        let warm = load_image_cached(&cache, &game_dir, "img/0.png").unwrap();
+        assert_eq!(warm.data, cold.data);
+        drop(pf);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 重複・空・キャッシュ済みのパスは依頼しない。1 回の依頼は上限枚数まで。
+    #[test]
+    fn image_hints_skip_duplicates_cached_paths_and_cap_the_batch() {
+        let (game_dir, dir) = prefetch_game("prefetch-images-cap", 20);
+        let cache = Arc::new(Mutex::new(UiCaches::new()));
+        let pf = Prefetcher::new(
+            cache.clone(),
+            game_dir.clone(),
+            "noiria-prefetch-images-cap".into(),
+        );
+        let mut hint = vec![
+            String::new(),
+            "img/0.png".to_string(),
+            "img/0.png".to_string(),
+        ];
+        hint.extend(img_paths(20));
+        pf.images(hint);
+        assert!(wait_until(std::time::Duration::from_secs(10), || {
+            images_cached(&cache) == MAX_IMAGES_PER_HINT
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(images_cached(&cache), MAX_IMAGES_PER_HINT);
+        drop(pf);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 先読みワーカーがデコード中の画像は、表示側が二重にデコードせず完了を待つ（待った結果が当たる）。
+    #[test]
+    fn real_load_waits_for_an_inflight_prefetch_instead_of_decoding_twice() {
+        let (game_dir, dir) = prefetch_game("prefetch-images-wait", 1);
+        let cache = Arc::new(Mutex::new(UiCaches::new()));
+        let mark = DecodingMark::begin(&cache, "img/0.png").expect("先頭の印は取れる");
+        assert!(DecodingMark::begin(&cache, "img/0.png").is_none());
+        // 元ファイルを消しておく: 表示側が自分でデコードしようとすると失敗するので、待たなかった場合に検出できる。
+        let pixmap = Arc::new(load_image_checked(&game_dir, "img/0.png").unwrap());
+        std::fs::remove_file(dir.join("img/0.png")).unwrap();
+        let waiter = {
+            let (cache, game_dir) = (cache.clone(), game_dir.clone());
+            std::thread::spawn(move || load_image_cached(&cache, &game_dir, "img/0.png"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiter.is_finished(), "デコード中の間は待っているはず");
+        cache
+            .lock_unpoisoned()
+            .images
+            .insert("img/0.png".into(), pixmap.clone());
+        drop(mark);
+        let got = waiter.join().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&got, &pixmap));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 先読みが失敗（デコード不能）で終わっても待機中の表示側は起こされ、自分の読込で従来どおりエラーになる。
+    #[test]
+    fn failed_prefetch_wakes_the_waiter_which_then_reports_its_own_error() {
+        let (game_dir, dir) = prefetch_game("prefetch-images-fail", 0);
+        let cache = Arc::new(Mutex::new(UiCaches::new()));
+        let mark = DecodingMark::begin(&cache, "img/missing.png").unwrap();
+        let waiter = {
+            let (cache, game_dir) = (cache.clone(), game_dir.clone());
+            std::thread::spawn(move || load_image_cached(&cache, &game_dir, "img/missing.png"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(mark);
+        assert!(waiter.join().unwrap().is_err());
+        assert!(cache.lock_unpoisoned().decoding.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 存在しない・壊れた画像の先読みは黙って捨てる（キャッシュも待機印も残さない）。
+    #[test]
+    fn prefetching_a_missing_image_leaves_no_trace() {
+        let (game_dir, dir) = prefetch_game("prefetch-images-missing", 1);
+        std::fs::write(dir.join("img/bad.png"), b"not a png").unwrap();
+        let cache = Arc::new(Mutex::new(UiCaches::new()));
+        let pf = Prefetcher::new(
+            cache.clone(),
+            game_dir,
+            "noiria-prefetch-images-missing".into(),
+        );
+        pf.images(vec![
+            "img/none.png".into(),
+            "img/bad.png".into(),
+            "img/0.png".into(),
+        ]);
+        assert!(wait_until(std::time::Duration::from_secs(10), || {
+            images_cached(&cache) == 1
+        }));
+        drop(pf);
+        let guard = cache.lock_unpoisoned();
+        assert!(guard.decoding.is_empty());
+        assert!(guard.queued.is_empty());
+        drop(guard);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 画像の先読みを大量に積んだまま drop しても、ワーカーは止まって join され、以降キャッシュは増えない。
+    #[test]
+    fn dropping_with_image_hints_pending_stops_the_worker() {
+        let (game_dir, dir) = prefetch_game("prefetch-images-drop", 40);
+        let cache = Arc::new(Mutex::new(UiCaches::new()));
+        let pf = Prefetcher::new(
+            cache.clone(),
+            game_dir,
+            "noiria-prefetch-images-drop".into(),
+        );
+        for chunk in img_paths(40).chunks(MAX_IMAGES_PER_HINT) {
+            pf.images(chunk.to_vec());
+        }
+        drop(pf);
+        let after_drop = images_cached(&cache);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(
+            images_cached(&cache),
+            after_drop,
+            "drop 後も先読みが続いている"
+        );
+        assert!(cache.lock_unpoisoned().decoding.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
