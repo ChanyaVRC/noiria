@@ -1,5 +1,6 @@
 //! スレッド間ブリッジ: メイン(Win32) ⇔ スクリプト(V8) ⇔ オーディオ。
 
+#[cfg(feature = "engine-v8")]
 use std::mem::DropGuard;
 #[cfg(windows)]
 use std::sync::atomic::AtomicIsize;
@@ -348,10 +349,11 @@ impl TickSync {
     /// スクリプトスレッド側（V8 の `op_wait` のみ）: 自分がこの世代の仮想クロック
     /// 前進に反応したことを報告する。`request_for` が設定した `remaining` を
     /// 1 減らし、0 以下になった（＝期待していた全 `op_wait` が反応し終えた）
-    /// 呼び出しだけが実際に `mark_complete` する。`ops_sys.rs`（engine-v8）からしか
-    /// 呼ばれないため、engine-v8 未使用ビルドでは未使用になる（dead_code を
-    /// 明示的に許可する）。
-    #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
+    /// 呼び出しだけが実際に `mark_complete` する。
+    #[cfg_attr(
+        all(not(feature = "engine-v8"), not(test)),
+        expect(dead_code, reason = "V8 op_wait 仮想クロック同期専用")
+    )]
     pub(crate) fn react(&self, generation: u64) {
         let complete = {
             let mut state = self.0.v8.lock_unpoisoned();
@@ -369,7 +371,10 @@ impl TickSync {
     /// V8 の `op_wait` が期限へ到達した tick では、native future の完了だけで
     /// barrier を開けると、その Promise 継続が次の仮想 tick へずれる。外側の
     /// `poll_event_loop` がマイクロタスクを drain するまで反応を保留する。
-    #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(feature = "engine-v8"), not(test)),
+        expect(dead_code, reason = "V8 op_wait 仮想クロック同期専用")
+    )]
     pub(crate) fn defer_react(&self, generation: u64) {
         let mut state = self.0.v8.lock_unpoisoned();
         if state.generation != generation {
@@ -381,13 +386,19 @@ impl TickSync {
             .store(state.deferred, Ordering::SeqCst);
     }
 
-    #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "engine-v8"),
+        expect(dead_code, reason = "V8 op_wait 仮想クロック同期専用")
+    )]
     pub(crate) fn has_deferred_reactors(&self) -> bool {
         self.0.deferred_count.load(Ordering::SeqCst) > 0
     }
 
     /// V8 のイベントループが静止した後、期限到達 waiter の保留反応をまとめて適用する。
-    #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(feature = "engine-v8"), not(test)),
+        expect(dead_code, reason = "V8 op_wait 仮想クロック同期専用")
+    )]
     pub(crate) fn flush_deferred(&self) {
         let complete_generation = {
             let mut state = self.0.v8.lock_unpoisoned();
@@ -454,7 +465,7 @@ impl PendingWaits {
 
     /// `op_wait`（V8 版）の仮想分岐: 待機開始時にカウントを増やし、スコープ終了（キャンセル・
     /// unwind を含む）で必ず減らすガードを返す。
-    #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
+    #[cfg(feature = "engine-v8")]
     pub(crate) fn enter(&self) -> DropGuard<Self, impl FnOnce(Self)> {
         self.0.fetch_add(1, Ordering::SeqCst);
         DropGuard::new(self.clone(), |waits| {

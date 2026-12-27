@@ -657,19 +657,29 @@ fn voice_lead(
 /// 各揺らぎの深さはユーザー評価「うなりが深すぎる」を受けて一律ほぼ半分に
 /// 減らした（docs/bgm-design-notes.md §6.4）。ゼロにはしない（完全に静的な
 /// 「テストトーン」への逆戻り禁止）。
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(crate) struct PadParams {
+    pub level: f32,
+    pub lpf_hz: f32,
+    pub attack: f32,
+    pub release: f32,
+}
+
 pub(crate) fn add_pad(
     buf: &mut Stereo,
-    sr: u32,
     start_s: usize,
     len_s: usize,
     freqs: &[f32],
-    level: f32,
-    lpf_hz: f32,
-    attack: f32,
-    release: f32,
+    params: PadParams,
     seed: u64,
 ) {
+    let sr = buf.sr;
+    let PadParams {
+        level,
+        lpf_hz,
+        attack,
+        release,
+    } = params;
     let srf = sr as f32;
     let adsr = Adsr {
         a: attack,
@@ -774,7 +784,6 @@ fn synth_bass_note(freq: f32, dur_s: f32, sr: u32, adsr: Adsr, cutoff_hz: f32) -
 /// エレピ特有の音色変化を作る（2op FM スタックによるエレピ設計の定石）。
 /// ビブラートは発音から遅れて緩やかに立ち上がる。純サイン波の単独露出には
 /// あたらない（FM で常に倍音を持つ）。
-#[allow(clippy::too_many_arguments)]
 fn fm_epiano_note(
     freq: f32,
     hold_secs: f32,
@@ -818,10 +827,8 @@ fn fm_epiano_note(
 /// レガートな FM エレピのメロディ音符を1つ、コーラスで軽くステレオに広げて
 /// からメインバスへ加算する。アタックはなだらか（`a=0.07s`）で、撥弦のような
 /// 急峻なオンセットにならない。
-#[allow(clippy::too_many_arguments)]
 fn add_lead_note(
     buf: &mut Stereo,
-    sr: u32,
     start_s: usize,
     freq: f32,
     hold_secs: f32,
@@ -829,6 +836,7 @@ fn add_lead_note(
     pan: f32,
     seed: u64,
 ) {
+    let sr = buf.sr;
     let adsr = Adsr {
         a: 0.07,
         d: 0.12,
@@ -1029,6 +1037,13 @@ struct Chord {
 // re-export local alias to avoid clippy confusion with ChordQ enum name in call sites
 type ChordQuality = ChordQ;
 
+#[derive(Clone, Copy)]
+struct DelayParams {
+    base_secs: f32,
+    feedback: f32,
+    wet: f32,
+}
+
 /// リバーブのパラメータ束（`render_looped` の引数を減らすための小さな構造体）。
 #[derive(Clone, Copy)]
 struct ReverbParams {
@@ -1043,13 +1058,10 @@ fn bar_secs(bpm: f32) -> f32 {
 
 /// ループ長 + テールをレンダリングし、ディレイ→リバーブをかけ、テールを
 /// 折り返し、マスタリングして返す共通ラッパ。`build` が dry な声部を書き込む。
-#[allow(clippy::too_many_arguments)]
 fn render_looped<F: FnOnce(&mut Stereo, u32)>(
     loop_secs: f32,
     tail_secs: f32,
-    delay_base_secs: f32,
-    delay_feedback: f32,
-    delay_wet: f32,
+    delay: DelayParams,
     reverb: ReverbParams,
     target_rms_dbfs: f32,
     build: F,
@@ -1059,7 +1071,7 @@ fn render_looped<F: FnOnce(&mut Stereo, u32)>(
     let total_n = loop_n + (tail_secs * sr as f32).round() as usize;
     let mut buf = Stereo::zeros(sr, total_n);
     build(&mut buf, sr);
-    apply_delay(&mut buf, delay_base_secs, delay_feedback, delay_wet);
+    apply_delay(&mut buf, delay.base_secs, delay.feedback, delay.wet);
     apply_reverb(&mut buf, reverb.feedback, reverb.damp, reverb.wet);
     let mut folded = fold_tail_into_loop(&buf, loop_n);
     finalize_master(&mut folded, target_rms_dbfs);
@@ -1135,9 +1147,11 @@ pub fn render_main() -> Stereo {
     render_looped(
         loop_secs,
         3.6,
-        delay_base,
-        0.30,
-        0.22,
+        DelayParams {
+            base_secs: delay_base,
+            feedback: 0.30,
+            wet: 0.22,
+        },
         reverb,
         -15.0,
         move |buf, sr| {
@@ -1158,14 +1172,15 @@ pub fn render_main() -> Stereo {
                     let len_s = (chord_span_bars as f32 * bar * srf) as usize;
                     add_pad(
                         buf,
-                        sr,
                         start_s,
                         len_s,
                         &pad_tones,
-                        0.60,
-                        1200.0,
-                        0.9,
-                        1.2,
+                        PadParams {
+                            level: 0.60,
+                            lpf_hz: 1200.0,
+                            attack: 0.9,
+                            release: 1.2,
+                        },
                         0x9001 + bar_idx as u64,
                     );
                 }
@@ -1205,7 +1220,6 @@ pub fn render_main() -> Stereo {
                     let pan = if beat_i % 2 == 0 { -0.28 } else { 0.28 };
                     add_lead_note(
                         buf,
-                        sr,
                         start_s,
                         freq,
                         hold,
@@ -1288,9 +1302,11 @@ pub fn render_alt_calm() -> Stereo {
     render_looped(
         loop_secs,
         3.8,
-        delay_base,
-        0.28,
-        0.16,
+        DelayParams {
+            base_secs: delay_base,
+            feedback: 0.28,
+            wet: 0.16,
+        },
         reverb,
         -17.5,
         move |buf, sr| {
@@ -1305,14 +1321,15 @@ pub fn render_alt_calm() -> Stereo {
                 // フェード気味にする）。疎なメロディを常時支える土台にする。
                 add_pad(
                     buf,
-                    sr,
                     start_s as usize,
                     (chord_span_bars as f32 * bar * srf) as usize,
                     &tones,
-                    0.62,
-                    1000.0,
-                    1.1,
-                    1.5,
+                    PadParams {
+                        level: 0.62,
+                        lpf_hz: 1000.0,
+                        attack: 1.1,
+                        release: 1.5,
+                    },
                     0x1001 + ci as u64,
                 );
 
@@ -1343,7 +1360,6 @@ pub fn render_alt_calm() -> Stereo {
                 // ユーザーの聴感（うなり過多）を優先し、0.6dB のクレスト不足は許容する。
                 add_lead_note(
                     buf,
-                    sr,
                     (s1.max(0.0) * srf) as usize,
                     mel1,
                     3.4,
@@ -1358,7 +1374,6 @@ pub fn render_alt_calm() -> Stereo {
                 let s2 = (ci * chord_span_bars) as f32 * bar + beat * 3.6 + t2;
                 add_lead_note(
                     buf,
-                    sr,
                     (s2.max(0.0) * srf) as usize,
                     mel2,
                     3.4,
@@ -1429,9 +1444,11 @@ pub fn render_alt_tension() -> Stereo {
     render_looped(
         loop_secs,
         3.0,
-        delay_base,
-        0.26,
-        0.18,
+        DelayParams {
+            base_secs: delay_base,
+            feedback: 0.26,
+            wet: 0.18,
+        },
         reverb,
         -16.0,
         move |buf, sr| {
@@ -1455,14 +1472,15 @@ pub fn render_alt_tension() -> Stereo {
                 // 倍音を足して、帯域バランスと重心を実曲レンジへ引き上げる。
                 add_pad(
                     buf,
-                    sr,
                     (bar0 as f32 * bar * srf) as usize,
                     (3.2 * bar * srf) as usize,
                     &tones,
-                    0.60,
-                    1500.0,
-                    1.3,
-                    1.5,
+                    PadParams {
+                        level: 0.60,
+                        lpf_hz: 1500.0,
+                        attack: 1.3,
+                        release: 1.5,
+                    },
                     0x2001 + ci as u64,
                 );
                 // 1オクターブ上の薄いダブリング（「こもった電子音」対策の中高域
@@ -1470,14 +1488,15 @@ pub fn render_alt_tension() -> Stereo {
                 let tones_8va: Vec<f32> = tones.iter().map(|&f| f * 2.0).collect();
                 add_pad(
                     buf,
-                    sr,
                     (bar0 as f32 * bar * srf) as usize,
                     (3.2 * bar * srf) as usize,
                     &tones_8va,
-                    0.22,
-                    2200.0,
-                    1.6,
-                    1.5,
+                    PadParams {
+                        level: 0.22,
+                        lpf_hz: 2200.0,
+                        attack: 1.6,
+                        release: 1.5,
+                    },
                     0x2101 + ci as u64,
                 );
 

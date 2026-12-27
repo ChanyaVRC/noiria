@@ -129,10 +129,7 @@ pub(crate) fn op_layer_fill(
             page,
             to_u32(w),
             to_u32(h),
-            to_u8(r),
-            to_u8(g),
-            to_u8(b),
-            to_u8(a),
+            [to_u8(r), to_u8(g), to_u8(b), to_u8(a)],
         )
         .map_err(err)
 }
@@ -158,10 +155,7 @@ pub(crate) fn op_layer_msgbox(
             to_u32(w),
             to_u32(h),
             to_u32(radius),
-            to_u8(r),
-            to_u8(g),
-            to_u8(b),
-            to_u8(a),
+            [to_u8(r), to_u8(g), to_u8(b), to_u8(a)],
         )
         .map_err(err)
 }

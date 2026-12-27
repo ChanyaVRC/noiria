@@ -12,9 +12,6 @@ use std::f64::consts::PI;
 
 /// 仕様書 4.3.1 の Vorbis 窓関数。`n` は現在ブロックのサイズ、`blockflag` は long/short、
 /// `prev_window_flag`/`next_window_flag` は long ブロック時のみ意味を持つ。
-// ループ変数 i は書き込み先の添字であると同時に区間内オフセット計算にも使うため、
-// enumerate+skip/take への書き換えはかえって読みにくくなる。
-#[allow(clippy::needless_range_loop)]
 pub fn build_window(
     n: usize,
     blockflag: bool,
@@ -43,18 +40,19 @@ pub fn build_window(
     };
 
     let mut w = vec![0f32; n];
-    for i in left_window_start..left_window_end {
-        let x = (i - left_window_start) as f64 + 0.5;
+    for (k, dst) in w[left_window_start..left_window_end].iter_mut().enumerate() {
+        let x = k as f64 + 0.5;
         let inner = (x / left_n as f64) * (PI / 2.0);
-        w[i] = (PI / 2.0 * inner.sin().powi(2)).sin() as f32;
+        *dst = (PI / 2.0 * inner.sin().powi(2)).sin() as f32;
     }
-    for i in left_window_end..right_window_start {
-        w[i] = 1.0;
-    }
-    for i in right_window_start..right_window_end {
-        let x = (i - right_window_start) as f64 + 0.5;
+    w[left_window_end..right_window_start].fill(1.0);
+    for (k, dst) in w[right_window_start..right_window_end]
+        .iter_mut()
+        .enumerate()
+    {
+        let x = k as f64 + 0.5;
         let inner = (x / right_n as f64) * (PI / 2.0) + (PI / 2.0);
-        w[i] = (PI / 2.0 * inner.sin().powi(2)).sin() as f32;
+        *dst = (PI / 2.0 * inner.sin().powi(2)).sin() as f32;
     }
     w
 }
@@ -141,7 +139,6 @@ impl Imdct {
     }
 
     /// `scratch` を再利用して `out` (長さ n) へ直接書き込む。
-    #[allow(clippy::needless_range_loop)]
     pub fn transform_into(&self, x: &[f32], scratch: &mut ImdctScratch, out: &mut [f32]) {
         debug_assert_eq!(x.len(), self.n / 2);
         debug_assert_eq!(out.len(), self.n);
@@ -215,18 +212,17 @@ impl Imdct {
 /// テスト/検証専用の素朴な forward MDCT (kernel-sum, スケールなし)。
 /// 本番デコーダでは使わない (Vorbis はエンコーダ側の変換なので decode 専用実装には不要)。
 #[cfg(test)]
-#[allow(clippy::needless_range_loop)]
 fn forward_mdct(x: &[f32], n: usize) -> Vec<f32> {
     let n0 = n as f64 / 4.0 + 0.5;
-    let mut out = vec![0f32; n / 2];
-    for k in 0..n / 2 {
-        let mut acc = 0f64;
-        for (i, &xi) in x.iter().enumerate() {
-            acc += xi as f64 * (2.0 * PI / n as f64 * (i as f64 + n0) * (k as f64 + 0.5)).cos();
-        }
-        out[k] = acc as f32;
-    }
-    out
+    (0..n / 2)
+        .map(|k| {
+            let mut acc = 0f64;
+            for (i, &xi) in x.iter().enumerate() {
+                acc += xi as f64 * (2.0 * PI / n as f64 * (i as f64 + n0) * (k as f64 + 0.5)).cos();
+            }
+            acc as f32
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use image::RgbaImage;
-use noiria_tools::paint::{aa_circle, aa_rounded_rect_stroke};
+use noiria_tools::paint::{Rect, aa_circle, aa_rounded_rect_stroke};
 
 /// icon_spark.png (W3) と同じ 28x28 の丸バッジ意匠だが、`bright` で内側の明るさを
 /// 変える（true=開いた目=明るい黄、false=閉じた目=暗いオレンジ）ことで、[animstart] の
@@ -31,10 +31,12 @@ fn draw_frame(bright: bool) -> RgbaImage {
     aa_circle(&mut img, cx, cy, if bright { 7.0 } else { 3.0 }, inner);
     aa_rounded_rect_stroke(
         &mut img,
-        cx - 13.0,
-        cy - 13.0,
-        26.0,
-        26.0,
+        Rect {
+            x: cx - 13.0,
+            y: cy - 13.0,
+            w: 26.0,
+            h: 26.0,
+        },
         13.0,
         1.4,
         [140, 96, 30, 200],

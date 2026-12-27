@@ -67,20 +67,23 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     format!("スクリプトスレッドが panic しました: {msg}")
 }
 
+fn dialog_text(message: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(feature = "dist")]
+    if let Some(path) = crate::dist_logger::log_path() {
+        return std::borrow::Cow::Owned(format!(
+            "{message}\n\n詳細はログを参照してください:\n{}",
+            path.display()
+        ));
+    }
+    std::borrow::Cow::Borrowed(message)
+}
+
 /// 致命エラーを報告する: ログ + stderr、許可されていれば `MessageBoxW`。
 pub(crate) fn report(title: &str, message: &str) {
     log::error!("{title}: {message}");
     let _ = writeln!(std::io::stderr(), "Error: {title}: {message}");
     if dialog_allowed() {
-        #[allow(unused_mut)]
-        let mut text = message.to_string();
-        #[cfg(feature = "dist")]
-        if let Some(path) = crate::dist_logger::log_path() {
-            text.push_str(&format!(
-                "\n\n詳細はログを参照してください:\n{}",
-                path.display()
-            ));
-        }
+        let text = dialog_text(message);
         message_box(title, &text);
     }
 }

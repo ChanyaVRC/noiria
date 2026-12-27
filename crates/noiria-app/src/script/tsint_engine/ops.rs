@@ -8,7 +8,7 @@ use tsint::Interpreter;
 use tsint::value::Value;
 use tsint::vm::{HostPromise, Vm};
 
-use crate::script::engine_state::{EngineError, EngineState, video_optional_frame};
+use crate::script::engine_state::{AudioPlayOpts, EngineError, EngineState, video_optional_frame};
 use crate::script::numconv::{to_time_ms, wait_duration};
 
 use super::convert::*;
@@ -194,10 +194,7 @@ const ES_OPS: &[(&str, usize, EsFn)] = &[
                 &a.str(1),
                 a.u32(2),
                 a.u32(3),
-                a.u8(4),
-                a.u8(5),
-                a.u8(6),
-                a.u8(7),
+                [a.u8(4), a.u8(5), a.u8(6), a.u8(7)],
             ),
         )
     }),
@@ -210,10 +207,7 @@ const ES_OPS: &[(&str, usize, EsFn)] = &[
                 a.u32(2),
                 a.u32(3),
                 a.u32(4),
-                a.u8(5),
-                a.u8(6),
-                a.u8(7),
-                a.u8(8),
+                [a.u8(5), a.u8(6), a.u8(7), a.u8(8)],
             ),
         )
     }),
@@ -311,11 +305,13 @@ const ES_OPS: &[(&str, usize, EsFn)] = &[
         let r = es.audio_play(
             &a.str(0),
             &a.str(1),
-            a.bool(2),
-            a.f64(3),
-            a.u32(4),
-            a.f64(5),
-            a.bool(6),
+            AudioPlayOpts {
+                looping: a.bool(2),
+                volume: a.f64(3),
+                fade_in_ms: a.u32(4),
+                start_position_ms: a.f64(5),
+                start_paused: a.bool(6),
+            },
         );
         unit(vm, r)
     }),

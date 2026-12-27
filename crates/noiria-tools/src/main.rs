@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use image::{Rgb, Rgba, RgbaImage};
 use noiria_tools::paint::{
-    Color, aa_bezier, aa_circle, aa_ellipse_soft, aa_line, aa_rounded_rect, aa_rounded_rect_stroke,
-    add_radial_glow, blend_over, dither_noise, fbm_noise, fill_vertical_gradient, lerp, lerp_color,
-    smoothstep01, soft_shadow_rect, vignette,
+    Color, Rect, aa_bezier, aa_circle, aa_ellipse_soft, aa_line, aa_rounded_rect,
+    aa_rounded_rect_stroke, add_radial_glow, blend_over, dither_noise, fbm_noise,
+    fill_vertical_gradient, lerp, lerp_color, smoothstep01, soft_shadow_rect, vignette,
 };
 use noiria_tools::{synth, wavout};
 
@@ -187,10 +187,12 @@ fn bg_room(path: &Path) -> Result<()> {
     // 内枠（影を落として奥行きを出す）
     aa_rounded_rect_stroke(
         &mut img,
-        win_x,
-        win_y,
-        win_w,
-        win_h,
+        Rect {
+            x: win_x,
+            y: win_y,
+            w: win_w,
+            h: win_h,
+        },
         4.0,
         5.0,
         [40, 30, 22, 200],
@@ -318,7 +320,7 @@ fn draw_bookshelf(img: &mut RgbaImage, x: f32, top: f32, w: f32, bottom: f32) {
             seed += 1;
         }
     }
-    aa_rounded_rect_stroke(img, x, top, w, h, 6.0, 2.0, [20, 14, 10, 200]);
+    aa_rounded_rect_stroke(img, Rect { x, y: top, w, h }, 6.0, 2.0, [20, 14, 10, 200]);
 }
 
 /// 夕暮れの街風グラデーション + 太陽グロー + 雲 + 大気遠近ビル群 + 電線

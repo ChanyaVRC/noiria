@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use image::RgbaImage;
-use noiria_tools::paint::{aa_circle, aa_rounded_rect_stroke};
+use noiria_tools::paint::{Rect, aa_circle, aa_rounded_rect_stroke};
 
 fn main() -> Result<()> {
     let path: PathBuf = std::env::args()
@@ -24,10 +24,12 @@ fn main() -> Result<()> {
     aa_circle(&mut img, cx, cy, 7.0, [255, 250, 230, 255]);
     aa_rounded_rect_stroke(
         &mut img,
-        cx - 13.0,
-        cy - 13.0,
-        26.0,
-        26.0,
+        Rect {
+            x: cx - 13.0,
+            y: cy - 13.0,
+            w: 26.0,
+            h: 26.0,
+        },
         13.0,
         1.4,
         [140, 96, 30, 200],

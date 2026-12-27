@@ -1,8 +1,6 @@
 //! Win32 / X11 のウィンドウ実装が共有する、OS 非依存の入力まわりのロジック。
 //! 純粋な状態機械だけを置き、単体テストで挙動を固定する。
 
-#![cfg_attr(windows, allow(dead_code))]
-
 use std::time::{Duration, Instant};
 
 /// ウィンドウの閉じる操作でスクリプトへ送る `kind:"key"` の key 名。
@@ -72,12 +70,14 @@ pub(crate) fn is_keyup_tracked(key: &str) -> bool {
 }
 
 /// X11 のキーイベント（簡略表現）。
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyEv {
     Press { keycode: u8, time: u32 },
     Release { keycode: u8, time: u32 },
 }
 
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyAct {
     Down(u8),
@@ -90,11 +90,13 @@ pub(crate) enum KeyAct {
 ///
 /// KeyRelease は対の相手が来るか確定するまで保留する。呼び出し側は、キューが空になったら
 /// 少し待って（`has_pending`）それでも後続が無ければ `flush` で確定させること。
+#[cfg(any(unix, test))]
 #[derive(Default)]
 pub(crate) struct RepeatFilter {
     pending: Option<(u8, u32)>,
 }
 
+#[cfg(any(unix, test))]
 impl RepeatFilter {
     pub(crate) fn has_pending(&self) -> bool {
         self.pending.is_some()

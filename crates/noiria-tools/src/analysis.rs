@@ -660,7 +660,19 @@ mod am_depth_tests {
             .iter()
             .map(|&s| synth::degree_freq(synth::C4, s))
             .collect();
-        synth::add_pad(&mut buf, sr, 0, n, &freqs, 0.60, 1200.0, 0.9, 1.2, 0x9001);
+        synth::add_pad(
+            &mut buf,
+            0,
+            n,
+            &freqs,
+            synth::PadParams {
+                level: 0.60,
+                lpf_hz: 1200.0,
+                attack: 0.9,
+                release: 1.2,
+            },
+            0x9001,
+        );
         let mono: Vec<f32> = buf
             .l
             .iter()

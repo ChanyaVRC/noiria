@@ -309,18 +309,23 @@ pub fn aa_rounded_rect(
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
 /// アンチエイリアス付き角丸矩形の輪郭線（枠）。
-#[allow(clippy::too_many_arguments)]
 pub fn aa_rounded_rect_stroke(
     img: &mut RgbaImage,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    rect: Rect,
     radius: f32,
     thickness: f32,
     color: Color,
 ) {
+    let Rect { x, y, w, h } = rect;
     let cx = x + w / 2.0;
     let cy = y + h / 2.0;
     let half_w = w / 2.0;

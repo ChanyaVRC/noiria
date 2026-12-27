@@ -115,10 +115,7 @@ fn load_game_font_bytes(game_dir: &GameDir) -> Vec<Vec<u8>> {
 pub(crate) struct EngineState {
     pub(crate) scene: SharedScene,
     pub(crate) wake: WakeSink,
-    /// V8 版 `op_trans_wait`（`ops_trans.rs`）専用。tsint 版は自前のポーリングループ
-    /// （`tsint_engine::PendingOps::trans`）で待つためこのフィールドを読まない
-    /// （engine-v8 を無効化したビルドでは未使用になるので dead_code を明示的に許可する）。
-    #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
+    /// トランジション完了通知（V8 の `op_trans_wait` と tsint のイベントループが待機に使う）。
     pub(crate) trans_notify: Arc<Notify>,
     pub(crate) audio_tx: Sender<AudioCmd>,
     pub(crate) audio_shared: Arc<AudioShared>,
@@ -139,9 +136,10 @@ pub(crate) struct EngineState {
     pub(crate) tick_sync: TickSync,
     /// `op_wait`（V8 版）の仮想 in-flight 数（`crate::bridge::PendingWaits` 参照）。
     /// headless.rs がこれを読んで V8 の tick ドレインバリアの要否を判定する。
-    /// tsint/windowed 経路では誰も書かない（engine-v8 未使用ビルドでは未読になるため
-    /// dead_code を明示的に許可する）。
-    #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "engine-v8"),
+        expect(dead_code, reason = "V8 op_wait 仮想クロック同期専用")
+    )]
     pub(crate) pending_waits: PendingWaits,
     pub(crate) texts: Texts,
     pub(crate) videos: Videos,
@@ -322,24 +320,24 @@ impl EngineState {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn layer_fill(
         &self,
         id: u32,
         page: &str,
         w: u32,
         h: u32,
-        r: u8,
-        g: u8,
-        b: u8,
-        a: u8,
+        rgba: [u8; 4],
     ) -> Result<(), EngineError> {
         log_op!(
             self,
-            "layer_fill {id} {page} {w}x{h} rgba=({r},{g},{b},{a})"
+            "layer_fill {id} {page} {w}x{h} rgba=({},{},{},{})",
+            rgba[0],
+            rgba[1],
+            rgba[2],
+            rgba[3]
         );
         let mut p = Pixmap::try_new(w, h)?;
-        p.fill([r, g, b, a]);
+        p.fill(rgba);
         let p = Arc::new(p);
         self.with_layer(page, id, |layer| {
             layer.pixmap = Some(p);
@@ -347,7 +345,6 @@ impl EngineState {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn layer_msgbox(
         &self,
         id: u32,
@@ -355,14 +352,11 @@ impl EngineState {
         w: u32,
         h: u32,
         radius: u32,
-        r: u8,
-        g: u8,
-        b: u8,
-        a: u8,
+        rgba: [u8; 4],
     ) -> Result<(), EngineError> {
         log_op!(self, "layer_msgbox {id} {page} {w}x{h}");
         let mut p = Pixmap::try_new(w, h)?;
-        p.fill_rounded_rect(0, 0, w, h, radius, [r, g, b, a]);
+        p.fill_rounded_rect(0, 0, w, h, radius, rgba);
         let p = Arc::new(p);
         self.with_layer(page, id, |layer| {
             layer.pixmap = Some(p);
@@ -972,17 +966,19 @@ impl EngineState {
 
     // ---- オーディオ ----
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn audio_play(
         &self,
         ch: &str,
         path: &str,
-        looping: bool,
-        volume: f64,
-        fade_in_ms: u32,
-        start_position_ms: f64,
-        start_paused: bool,
+        opts: AudioPlayOpts,
     ) -> Result<(), EngineError> {
+        let AudioPlayOpts {
+            looping,
+            volume,
+            fade_in_ms,
+            start_position_ms,
+            start_paused,
+        } = opts;
         if !start_position_ms.is_finite() || start_position_ms < 0.0 {
             return Err("音声の開始位置は有限の非負値で指定してください".to_string());
         }
@@ -1038,7 +1034,7 @@ impl EngineState {
     }
 
     /// 再生中、または Play 要求済みでデコード中か（再生終了待ちの判定。デコード中は `is_playing` が偽）。
-    #[cfg_attr(not(feature = "engine-tsint"), allow(dead_code))]
+    #[cfg(feature = "engine-tsint")]
     pub(crate) fn audio_busy(&self, ch: usize) -> bool {
         self.audio_shared.is_playing(ch) || self.audio_shared.is_play_pending(ch)
     }

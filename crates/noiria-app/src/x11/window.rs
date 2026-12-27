@@ -170,18 +170,18 @@ fn setup(p: &WindowedParams) -> Result<Connected> {
         | proto::EXPOSURE_MASK
         | proto::STRUCTURE_NOTIFY_MASK
         | proto::FOCUS_CHANGE_MASK;
-    let create = proto::req_create_window(
+    let create = proto::req_create_window(proto::CreateWindowParams {
         wid,
-        setup.root,
-        0,
-        0,
-        init_w.min(u16::MAX as u32) as u16,
-        init_h.min(u16::MAX as u32) as u16,
-        setup.depth,
-        setup.root_visual,
-        0,
+        parent: setup.root,
+        x: 0,
+        y: 0,
+        w: init_w.min(u16::MAX as u32) as u16,
+        h: init_h.min(u16::MAX as u32) as u16,
+        depth: setup.depth,
+        visual: setup.root_visual,
+        back_pixel: 0,
         event_mask,
-    );
+    });
     c.send_request(&create)?;
 
     c.send_request(&proto::req_create_gc(gc, wid))?;

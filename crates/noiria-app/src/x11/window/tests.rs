@@ -77,18 +77,18 @@ fn put_image_then_get_image_roundtrip_across_band_boundary() {
     // 帯サイズは 1280 幅で 40〜50 行程度になる想定なので、100 行あれば
     // 複数バンドをまたぐ。
     let h: u32 = 100;
-    let create = proto::req_create_window(
+    let create = proto::req_create_window(proto::CreateWindowParams {
         wid,
-        setup.root,
-        0,
-        0,
-        w as u16,
-        h as u16,
-        setup.depth,
-        setup.root_visual,
-        0,
-        0,
-    );
+        parent: setup.root,
+        x: 0,
+        y: 0,
+        w: w as u16,
+        h: h as u16,
+        depth: setup.depth,
+        visual: setup.root_visual,
+        back_pixel: 0,
+        event_mask: 0,
+    });
     c.send_request(&create).unwrap();
     c.send_request(&proto::req_create_gc(gc, wid)).unwrap();
     c.send_request(&proto::req_map_window(wid)).unwrap();

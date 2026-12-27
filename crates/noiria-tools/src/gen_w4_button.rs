@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use image::RgbaImage;
-use noiria_tools::paint::{aa_circle, aa_rounded_rect, aa_rounded_rect_stroke};
+use noiria_tools::paint::{Rect, aa_circle, aa_rounded_rect, aa_rounded_rect_stroke};
 
 /// 1 状態ぶんの矩形 (幅 120x44) を描く。normal/over/pressed で塗り色と
 /// 内側の小さな丸(状態インジケータ)の色を変えるだけの簡素な意匠。
@@ -17,10 +17,12 @@ fn draw_state(img: &mut RgbaImage, ox: f32, fill: [u8; 4], dot: [u8; 4]) {
     aa_rounded_rect(img, ox + 2.0, 2.0, w - 4.0, h - 4.0, 10.0, fill);
     aa_rounded_rect_stroke(
         img,
-        ox + 2.0,
-        2.0,
-        w - 4.0,
-        h - 4.0,
+        Rect {
+            x: ox + 2.0,
+            y: 2.0,
+            w: w - 4.0,
+            h: h - 4.0,
+        },
         10.0,
         1.6,
         [20, 20, 30, 200],

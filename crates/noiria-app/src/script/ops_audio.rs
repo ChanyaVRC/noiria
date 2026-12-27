@@ -9,7 +9,7 @@ use std::time::Duration;
 use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
 
-use crate::script::engine_state::EngineState;
+use crate::script::engine_state::{AudioPlayOpts, EngineState};
 use crate::script::numconv::to_u32;
 use crate::script::util::err;
 
@@ -29,11 +29,13 @@ pub(crate) fn op_audio_play(
         .audio_play(
             ch,
             path,
-            looping,
-            volume,
-            to_u32(fade_in_ms),
-            start_position_ms,
-            start_paused,
+            AudioPlayOpts {
+                looping,
+                volume,
+                fade_in_ms: to_u32(fade_in_ms),
+                start_position_ms,
+                start_paused,
+            },
         )
         .map_err(err)
 }

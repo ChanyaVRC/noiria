@@ -1219,24 +1219,24 @@ fn tick(hwnd: HWND, shared: &WindowShared) -> Duration {
             };
             let layers = scene.fore.values().filter(|l| l.visible).count();
             let (cw, ch) = shared.client_size.get();
-            crate::prof::frame(
-                fl.start,
+            crate::prof::frame(crate::prof::FrameMetrics {
+                start: fl.start,
                 compose,
                 convert,
                 scale,
                 blit,
                 memblit,
                 lock_wait,
-                now.elapsed(),
+                held: now.elapsed(),
                 layers,
                 animating,
-                fl.wakes,
-                (cw, ch),
-                shared
+                wakes: fl.wakes,
+                client: (cw, ch),
+                since_input: shared
                     .last_input
                     .get()
                     .map(|t| now.saturating_duration_since(t)),
-            );
+            });
             fl.wakes = 0;
         } else if let Some(damage) = damage {
             present(hwnd, shared, frame, damage);
