@@ -168,21 +168,30 @@ fn smoothstep(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// ストリングスの 1 声部を `start_s` から `hold` 秒保持して加算する。
+#[derive(Clone, Copy)]
+pub struct StringsParams {
+    pub hold: f32,
+    pub attack: f32,
+    pub release: f32,
+    pub level: f32,
+}
+
+/// ストリングスの 1 声部を `start_s` から `params.hold` 秒保持して加算する。
 /// `attack` / `release` は秒。声部ごとにシードでビブラート速度・遅れ・位相が違う。
-#[allow(clippy::too_many_arguments)]
 pub fn add_strings_run(
     buf: &mut Stereo,
-    sr: u32,
     start_s: usize,
     freq: f32,
-    hold: f32,
-    attack: f32,
-    release: f32,
-    level: f32,
+    params: StringsParams,
     seed: u64,
 ) {
-    let srf = sr as f32;
+    let StringsParams {
+        hold,
+        attack,
+        release,
+        level,
+    } = params;
+    let srf = buf.sr as f32;
     let mut rng = Rng::new(seed);
     let total = ((hold + release) * srf) as usize + 8;
     let vib_rate = 5.0 + rng.next_f32().abs() * 0.8;

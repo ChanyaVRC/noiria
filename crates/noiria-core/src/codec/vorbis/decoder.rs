@@ -93,8 +93,13 @@ impl VorbisStreamDecoder {
     /// identification / comment / setup の 3 ヘッダパケットからデコーダを構築する。
     pub fn new(id_packet: &[u8], setup_packet: &[u8]) -> Result<Self> {
         let (channels, sample_rate, blocksize_0, blocksize_1) = parse_identification(id_packet)?;
-        let (codebooks, floors, residues, mappings, modes) =
-            parse_setup(setup_packet, channels as u32)?;
+        let SetupTables {
+            codebooks,
+            floors,
+            residues,
+            mappings,
+            modes,
+        } = parse_setup(setup_packet, channels as u32)?;
 
         let win_short = build_window(blocksize_0, false, true, true, blocksize_0);
         let win_long = [
@@ -242,7 +247,6 @@ impl VorbisStreamDecoder {
                     self.residues[residue_number].decode_into(
                         &mut br,
                         &self.codebooks,
-                        ch,
                         half,
                         &sc.no_residue[..ch],
                         &mut sc.residue_vec[..ch],
@@ -271,7 +275,6 @@ impl VorbisStreamDecoder {
                         self.residues[residue_number].decode_into(
                             &mut br,
                             &self.codebooks,
-                            sub_ch,
                             half,
                             &sc.do_not_decode,
                             &mut sc.submap_out[..sub_ch],
@@ -420,17 +423,15 @@ fn parse_identification(data: &[u8]) -> Result<(u16, u32, usize, usize)> {
     Ok((channels as u16, sample_rate, blocksize_0, blocksize_1))
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_setup(
-    data: &[u8],
-    audio_channels: u32,
-) -> Result<(
-    Vec<Codebook>,
-    Vec<FloorConfig>,
-    Vec<ResidueSetup>,
-    Vec<Mapping>,
-    Vec<Mode>,
-)> {
+struct SetupTables {
+    codebooks: Vec<Codebook>,
+    floors: Vec<FloorConfig>,
+    residues: Vec<ResidueSetup>,
+    mappings: Vec<Mapping>,
+    modes: Vec<Mode>,
+}
+
+fn parse_setup(data: &[u8], audio_channels: u32) -> Result<SetupTables> {
     let mut br = BitReader::new(data);
     check_header_magic(&mut br, 5)?;
 
@@ -559,7 +560,13 @@ fn parse_setup(
     let framing = br.read(1);
     ensure!(framing != 0, "setup header framing bit が不正です");
 
-    Ok((codebooks, floors, residues, mappings, modes))
+    Ok(SetupTables {
+        codebooks,
+        floors,
+        residues,
+        mappings,
+        modes,
+    })
 }
 
 /// パケット列 (Ogg から再構築済み) をまとめてデコードする。

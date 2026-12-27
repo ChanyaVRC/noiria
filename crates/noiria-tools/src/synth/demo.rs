@@ -10,7 +10,7 @@ mod inst;
 
 use super::*;
 pub use inst::STRINGS_DETUNE_CENTS;
-use inst::{add_strings_run, piano_note};
+use inst::{StringsParams, add_strings_run, piano_note};
 
 // ============================================================
 // 曲の定義（スコア）
@@ -287,25 +287,31 @@ fn pan_for(semi: i32, spread: f32) -> f32 {
     ((semi as f32 - 6.0) / 30.0).clamp(-1.0, 1.0) * spread
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_piano(
-    buf: &mut Stereo,
-    sr: u32,
-    t: f32,
+#[derive(Clone, Copy)]
+struct PianoNote {
     semi: i32,
     vel: f32,
     hold: f32,
     release: f32,
     level: f32,
-    seed: u64,
-) {
-    let note = piano_note(sr, degree_freq(C4, semi), vel, hold, release, seed);
+}
+
+fn add_piano(buf: &mut Stereo, t: f32, note: PianoNote, seed: u64) {
+    let sr = buf.sr;
+    let samples = piano_note(
+        sr,
+        degree_freq(C4, note.semi),
+        note.vel,
+        note.hold,
+        note.release,
+        seed,
+    );
     add_mono_track(
         buf,
         (t.max(0.0) * sr as f32) as usize,
-        &note,
-        level,
-        pan_for(semi, 0.5),
+        &samples,
+        note.level,
+        pan_for(note.semi, 0.5),
     );
 }
 
@@ -335,13 +341,14 @@ fn build_song(buf: &mut Stereo, sr: u32, spec: &SongSpec, tm: &TimeMap) {
             let hold = tm.at(eb) - t0;
             add_strings_run(
                 buf,
-                sr,
                 (t0 * srf) as usize,
                 degree_freq(C4, x),
-                hold,
-                0.7,
-                0.8,
-                spec.strings_level,
+                StringsParams {
+                    hold,
+                    attack: 0.7,
+                    release: 0.8,
+                    level: spec.strings_level,
+                },
                 spec.seed + 0x100 + (ci * 8 + vi) as u64,
             );
         }
@@ -357,13 +364,14 @@ fn build_song(buf: &mut Stereo, sr: u32, spec: &SongSpec, tm: &TimeMap) {
             let t1 = tm.at(bar as f32 * 4.0 + 4.0);
             add_piano(
                 buf,
-                sr,
                 t0,
-                bass_semis(s.root),
-                0.55 * (1.0 + human.next_f32() * 0.08),
-                (t1 - t0) * 0.95,
-                0.35,
-                spec.bass_level,
+                PianoNote {
+                    semi: bass_semis(s.root),
+                    vel: 0.55 * (1.0 + human.next_f32() * 0.08),
+                    hold: (t1 - t0) * 0.95,
+                    release: 0.35,
+                    level: spec.bass_level,
+                },
                 spec.seed + 0x200 + bar as u64,
             );
             let (slots, pat): (usize, &[usize]) = match spec.comp_at_bar(bar) {
@@ -379,13 +387,14 @@ fn build_song(buf: &mut Stereo, sr: u32, spec: &SongSpec, tm: &TimeMap) {
                 let tone = arp[pat[k % pat.len()] % arp.len()];
                 add_piano(
                     buf,
-                    sr,
                     t,
-                    tone,
-                    vel,
-                    ((t1 - t) * 0.6).max(0.5),
-                    0.30,
-                    spec.arp_level,
+                    PianoNote {
+                        semi: tone,
+                        vel,
+                        hold: ((t1 - t) * 0.6).max(0.5),
+                        release: 0.30,
+                        level: spec.arp_level,
+                    },
                     spec.seed + 0x400 + (bar * 8 + k) as u64,
                 );
             }
@@ -403,13 +412,14 @@ fn build_song(buf: &mut Stereo, sr: u32, spec: &SongSpec, tm: &TimeMap) {
         let hold = (end - t) * 0.97 * (1.0 + human.next_f32() * 0.06);
         add_piano(
             buf,
-            sr,
             t,
-            semi,
-            vel,
-            hold,
-            0.25,
-            spec.lead_level,
+            PianoNote {
+                semi,
+                vel,
+                hold,
+                release: 0.25,
+                level: spec.lead_level,
+            },
             spec.seed + 0x300 + i as u64,
         );
     }
@@ -426,9 +436,11 @@ pub fn render_song(spec: &SongSpec) -> Stereo {
     render_looped(
         tm.total(),
         3.0,
-        0.5,
-        0.0,
-        0.0,
+        DelayParams {
+            base_secs: 0.5,
+            feedback: 0.0,
+            wet: 0.0,
+        },
         reverb,
         spec.target_rms_dbfs,
         |buf, sr| build_song(buf, sr, spec, &tm),

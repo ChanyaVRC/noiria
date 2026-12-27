@@ -103,35 +103,36 @@ impl ReqBuf {
     }
 }
 
+pub(crate) struct CreateWindowParams {
+    pub(crate) wid: u32,
+    pub(crate) parent: u32,
+    pub(crate) x: i16,
+    pub(crate) y: i16,
+    pub(crate) w: u16,
+    pub(crate) h: u16,
+    pub(crate) depth: u8,
+    pub(crate) visual: u32,
+    pub(crate) back_pixel: u32,
+    pub(crate) event_mask: u32,
+}
+
 /// CWBackPixel | CWEventMask の 2 値だけを使う CreateWindow。値リストは
 /// 昇順ビットの順で並べる必要がある（back-pixel が event-mask より前）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn req_create_window(
-    wid: u32,
-    parent: u32,
-    x: i16,
-    y: i16,
-    w: u16,
-    h: u16,
-    depth: u8,
-    visual: u32,
-    back_pixel: u32,
-    event_mask: u32,
-) -> Vec<u8> {
+pub(crate) fn req_create_window(p: CreateWindowParams) -> Vec<u8> {
     let value_mask: u32 = 0x0000_0002 /* CWBackPixel */ | 0x0000_0800 /* CWEventMask */;
-    let mut r = ReqBuf::new(OP_CREATE_WINDOW, depth, 40);
-    r.u32(wid)
-        .u32(parent)
-        .i16(x)
-        .i16(y)
-        .u16(w)
-        .u16(h)
+    let mut r = ReqBuf::new(OP_CREATE_WINDOW, p.depth, 40);
+    r.u32(p.wid)
+        .u32(p.parent)
+        .i16(p.x)
+        .i16(p.y)
+        .u16(p.w)
+        .u16(p.h)
         .u16(0) // border-width
         .u16(1) // class = InputOutput
-        .u32(visual)
+        .u32(p.visual)
         .u32(value_mask)
-        .u32(back_pixel)
-        .u32(event_mask);
+        .u32(p.back_pixel)
+        .u32(p.event_mask);
     r.finish()
 }
 

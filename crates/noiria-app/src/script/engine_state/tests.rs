@@ -72,7 +72,7 @@ fn layer_blit_image_clips_and_composites_onto_existing_layer() {
     let es = make_engine_state(&dir);
     let id = es.layer_new("image").unwrap();
     // 既存レイヤへの上書き（既存内容を消さない）を確認するため、先に透明キャンバスを確保。
-    es.layer_fill(id, "fore", 4, 4, 0, 0, 0, 0).unwrap();
+    es.layer_fill(id, "fore", 4, 4, [0, 0, 0, 0]).unwrap();
     // 中央 (over/緑) だけを clip して (0,0) へブリット。
     es.layer_blit_image(
         id,
@@ -122,15 +122,35 @@ fn audio_play_accepts_finite_nonnegative_start_and_rejects_invalid_values() {
     let es = make_engine_state(&dir);
     for start in [0.0, 2345.0, f64::MAX] {
         assert!(
-            es.audio_play("bgm", "clip.wav", true, 1.0, 0, start, false)
-                .is_ok(),
+            es.audio_play(
+                "bgm",
+                "clip.wav",
+                AudioPlayOpts {
+                    looping: true,
+                    volume: 1.0,
+                    fade_in_ms: 0,
+                    start_position_ms: start,
+                    start_paused: false,
+                },
+            )
+            .is_ok(),
             "有限の非負値は受理する: {start}"
         );
     }
     for start in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert!(
-            es.audio_play("bgm", "clip.wav", true, 1.0, 0, start, false)
-                .is_err(),
+            es.audio_play(
+                "bgm",
+                "clip.wav",
+                AudioPlayOpts {
+                    looping: true,
+                    volume: 1.0,
+                    fade_in_ms: 0,
+                    start_position_ms: start,
+                    start_paused: false,
+                },
+            )
+            .is_err(),
             "異常値はエラーにする: {start}"
         );
     }
@@ -145,8 +165,18 @@ fn audio_play_exposes_requested_start_before_audio_thread_acknowledges_it() {
     es.audio_shared
         .mark_play_requested(noiria_core::audio::CH_BGM, 111);
 
-    es.audio_play("bgm", "clip.wav", true, 1.0, 0, 2345.0, true)
-        .unwrap();
+    es.audio_play(
+        "bgm",
+        "clip.wav",
+        AudioPlayOpts {
+            looping: true,
+            volume: 1.0,
+            fade_in_ms: 0,
+            start_position_ms: 2345.0,
+            start_paused: true,
+        },
+    )
+    .unwrap();
 
     assert_eq!(es.audio_position("bgm").unwrap(), 2345);
     std::fs::remove_dir_all(&dir).ok();
@@ -1679,19 +1709,19 @@ fn oversized_dimensions_are_errors_not_allocations() {
     let es = make_engine_state(&dir);
     let id = es.layer_new("image").unwrap();
     assert!(
-        es.layer_fill(id, "fore", 100_000, 100_000, 0, 0, 0, 255)
+        es.layer_fill(id, "fore", 100_000, 100_000, [0, 0, 0, 255])
             .is_err()
     );
     assert!(
-        es.layer_fill(id, "fore", 1 << 31, 1 << 31, 0, 0, 0, 255)
+        es.layer_fill(id, "fore", 1 << 31, 1 << 31, [0, 0, 0, 255])
             .is_err()
     );
     assert!(
-        es.layer_msgbox(id, "fore", 100_000, 100_000, 4, 0, 0, 0, 255)
+        es.layer_msgbox(id, "fore", 100_000, 100_000, 4, [0, 0, 0, 255])
             .is_err()
     );
     assert!(es.thumb_capture_sized(100_000, 100_000).is_err());
-    assert!(es.layer_fill(id, "fore", 8, 8, 0, 0, 0, 255).is_ok());
+    assert!(es.layer_fill(id, "fore", 8, 8, [0, 0, 0, 255]).is_ok());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1709,7 +1739,7 @@ fn a_poisoned_scene_lock_does_not_cascade_into_later_ops() {
     .join();
     assert!(panicked.is_err() && es.scene.is_poisoned());
     let id = es.layer_new("image").unwrap();
-    es.layer_fill(id, "fore", 4, 4, 1, 2, 3, 255).unwrap();
+    es.layer_fill(id, "fore", 4, 4, [1, 2, 3, 255]).unwrap();
     es.layer_set_props(
         id,
         "fore",
@@ -1958,7 +1988,7 @@ fn layer_panel_rejects_oversized_dims_and_text_style_clamps_outline_width() {
     let mut img = Pixmap::new(4, 4);
     img.fill([100, 150, 200, 255]);
     save_png(&img, &dir.join("dot.png")).unwrap();
-    es.layer_fill(id, "fore", 4, 4, 0, 0, 0, 255).unwrap();
+    es.layer_fill(id, "fore", 4, 4, [0, 0, 0, 255]).unwrap();
     es.layer_blit_image(
         id,
         "fore",

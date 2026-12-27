@@ -226,8 +226,7 @@ const IDCT_C6: f32 = 0.191_341_72;
 const IDCT_C7: f32 = 0.097_545_16;
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn idct_1d(x0: f32, x1: f32, x2: f32, x3: f32, x4: f32, x5: f32, x6: f32, x7: f32) -> [f32; 8] {
+fn idct_1d([x0, x1, x2, x3, x4, x5, x6, x7]: [f32; 8]) -> [f32; 8] {
     if x1 == 0.0 && x2 == 0.0 && x3 == 0.0 && x4 == 0.0 && x5 == 0.0 && x6 == 0.0 && x7 == 0.0 {
         return [x0 * IDCT_C4; 8];
     }
@@ -265,7 +264,7 @@ fn idct8x8(block: &[f32; 64], out: &mut [f32; 64]) {
     let mut tmp = [0f32; 64];
     for y in 0..8 {
         let b = y * 8;
-        let r = idct_1d(
+        let r = idct_1d([
             block[b],
             block[b + 1],
             block[b + 2],
@@ -274,11 +273,11 @@ fn idct8x8(block: &[f32; 64], out: &mut [f32; 64]) {
             block[b + 5],
             block[b + 6],
             block[b + 7],
-        );
+        ]);
         tmp[b..b + 8].copy_from_slice(&r);
     }
     for x in 0..8 {
-        let c = idct_1d(
+        let c = idct_1d([
             tmp[x],
             tmp[8 + x],
             tmp[16 + x],
@@ -287,7 +286,7 @@ fn idct8x8(block: &[f32; 64], out: &mut [f32; 64]) {
             tmp[40 + x],
             tmp[48 + x],
             tmp[56 + x],
-        );
+        ]);
         for y in 0..8 {
             out[y * 8 + x] = c[y];
         }
@@ -502,20 +501,16 @@ fn decode_into_impl(
                     ensure!(comp.td < 4 && comp.ta < 4, "ハフマン表番号が不正");
                 }
                 // エントロピー符号化データ本体をデコード
-                return decode_scan(
-                    data,
-                    seg_end,
+                let hdr = ScanHeader {
                     width,
                     height,
-                    &comps,
-                    &qt,
-                    &dc_tables,
-                    &ac_tables,
+                    comps: &comps,
+                    qt: &qt,
+                    dc_tables: &dc_tables,
+                    ac_tables: &ac_tables,
                     restart_interval,
-                    rgba,
-                    simd_enabled(allow_simd),
-                    par,
-                );
+                };
+                return decode_scan(data, seg_end, &hdr, rgba, simd_enabled(allow_simd), par);
             }
             _ => {} // APPn / COM 等は無視
         }
@@ -833,27 +828,37 @@ impl Convert<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ScanHeader<'a> {
+    width: usize,
+    height: usize,
+    comps: &'a [Component],
+    qt: &'a [[u16; 64]; 4],
+    dc_tables: &'a [Option<Huffman>],
+    ac_tables: &'a [Option<Huffman>],
+    restart_interval: usize,
+}
+
+struct RestartSegments<'a> {
+    ranges: &'a [(usize, usize)],
+    interval: usize,
+    total_mcus: usize,
+}
+
 fn decode_scan(
     data: &[u8],
     scan_start: usize,
-    width: usize,
-    height: usize,
-    comps_in: &[Component],
-    qt: &[[u16; 64]; 4],
-    dc_tables: &[Option<Huffman>],
-    ac_tables: &[Option<Huffman>],
-    restart_interval: usize,
+    hdr: &ScanHeader,
     rgba: &mut Vec<u8>,
     simd: bool,
     par: Parallel,
 ) -> Result<(u32, u32)> {
+    let (width, height, restart_interval) = (hdr.width, hdr.height, hdr.restart_interval);
     ensure!(width > 0 && height > 0, "画像サイズが不正");
     ensure!(
         width * height <= MAX_PIXELS,
         "画像が大きすぎます: {width}x{height}"
     );
-    let comps: Vec<Component> = comps_in.to_vec();
+    let comps: Vec<Component> = hdr.comps.to_vec();
     let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
     let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
     ensure!(
@@ -879,9 +884,9 @@ fn decode_scan(
         .collect();
 
     let tables = ScanTables {
-        qt,
-        dc_tables,
-        ac_tables,
+        qt: hdr.qt,
+        dc_tables: hdr.dc_tables,
+        ac_tables: hdr.ac_tables,
         mcus_x,
         simd,
     };
@@ -891,17 +896,13 @@ fn decode_scan(
         let segments = (threads > 1 && restart_interval > 0 && total_mcus > restart_interval)
             .then(|| scan_restart_segments(data, scan_start, total_mcus.div_ceil(restart_interval)))
             .flatten();
-        if let Some(segments) = segments {
-            decode_segments_parallel(
-                data,
-                &segments,
-                &tables,
-                &comps,
-                restart_interval,
+        if let Some(ranges) = segments {
+            let segs = RestartSegments {
+                ranges: &ranges,
+                interval: restart_interval,
                 total_mcus,
-                &shared,
-                threads,
-            )?;
+            };
+            decode_segments_parallel(data, &segs, &tables, &comps, &shared, threads)?;
         } else {
             let mut comps = comps.clone();
             let mut br = BitReader::new(data, scan_start);
@@ -949,21 +950,19 @@ fn decode_scan(
 /// リスタート区間を複数スレッドでデコードする。区間 `i` は MCU `i * ri ..` から始まり、
 /// DC 予測 0・RST 直後のビットリーダで独立にデコードできる。失敗は区間番号が最小のものを返す
 /// （区間は昇順に取り出されるので、逐次デコードが最初に報告するエラーと一致する）。
-#[allow(clippy::too_many_arguments)]
 fn decode_segments_parallel(
     data: &[u8],
-    segments: &[(usize, usize)],
+    segments: &RestartSegments,
     tables: &ScanTables,
     comps: &[Component],
-    restart_interval: usize,
-    total_mcus: usize,
     planes: &SharedPlanes,
     threads: usize,
 ) -> Result<()> {
-    let per_job = segments.len().div_ceil(threads * 4).max(1);
-    let jobs: Vec<std::ops::Range<usize>> = (0..segments.len())
+    let ranges = segments.ranges;
+    let per_job = ranges.len().div_ceil(threads * 4).max(1);
+    let jobs: Vec<std::ops::Range<usize>> = (0..ranges.len())
         .step_by(per_job)
-        .map(|s| s..(s + per_job).min(segments.len()))
+        .map(|s| s..(s + per_job).min(ranges.len()))
         .collect();
     let first_error: Mutex<Option<(usize, anyhow::Error)>> = Mutex::new(None);
     // 記録済みの最小失敗区間番号。これより小さい区間は他スレッドの先行失敗で打ち切らない
@@ -977,10 +976,11 @@ fn decode_segments_parallel(
             if s >= failed_seg.load(Ordering::Relaxed) {
                 return;
             }
-            let (start, end) = segments[s];
+            let (start, end) = ranges[s];
             let mut comps = comps.to_vec();
             let mut br = BitReader::new(&data[start..end], 0);
-            let mcus = s * restart_interval..((s + 1) * restart_interval).min(total_mcus);
+            let mcus =
+                s * segments.interval..((s + 1) * segments.interval).min(segments.total_mcus);
             if let Err(e) = decode_mcu_range(tables, &mut comps, &mut br, mcus, 0, planes) {
                 let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.as_ref().is_none_or(|(i, _)| s < *i) {

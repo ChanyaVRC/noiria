@@ -201,7 +201,6 @@ pub(super) fn trans_args_from_value(vm: &mut Vm, v: &Value) -> Result<TransArgs,
         rule: opt_prop(vm, v, "rule", as_string)?,
         vague: opt_prop(vm, v, "vague", as_f32)?,
         from: opt_prop(vm, v, "from", as_string)?,
-        stay: opt_prop(vm, v, "stay", as_string)?,
     })
 }
 

@@ -3,8 +3,7 @@
 //!
 //! マウス座標の逆変換を誤ると全クリックがずれるため、ここに隔離して数値テストしている。
 
-#![cfg_attr(windows, allow(dead_code))]
-
+#[cfg(any(windows, test))]
 use noiria_core::pixmap::Rect;
 
 /// クライアント領域内でゲームフレームを表示する矩形（クライアント座標、px）。
@@ -100,6 +99,7 @@ pub(crate) struct ScaleCache {
     buf: Vec<u32>,
     key: Option<(u64, u32, u32)>,
     /// `buf` の拡大元の寸法。
+    #[cfg(any(windows, test))]
     src_size: (u32, u32),
     /// 拡大を実際に行った回数（キャッシュが効いているかのテスト用）。
     pub(crate) scales: u32,
@@ -138,7 +138,10 @@ impl ScaleCache {
                 scale_threads(),
             );
             self.key = Some(key);
-            self.src_size = (sw, sh);
+            #[cfg(any(windows, test))]
+            {
+                self.src_size = (sw, sh);
+            }
             self.scales += 1;
         }
         &self.buf
@@ -147,7 +150,7 @@ impl ScaleCache {
     /// `get` の部分更新版: 世代 `generation` の `src` が直前の世代から `dirty`（入力座標）の内側だけ変わったとき、
     /// 前の世代の拡大結果のうち影響する画素だけを計算し直す（`scale_bilinear_dirty`）。直前の世代を同じ寸法で
     /// 保持していなければ `get` と同じく全面を拡大する。戻り値の矩形は出力のうち書き換えた範囲（出力座標）。
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub(crate) fn get_damaged<'a>(
         &'a mut self,
         src: &'a [u32],
@@ -193,6 +196,7 @@ impl ScaleCache {
 
 /// 拡大したフレームを黒帯つきの `dw`x`dh` 全面バッファに置いたもの（X11 のようにサーバ側拡縮・帯塗りが無い経路用）。
 /// 出力全体のゼロ埋めはクライアントサイズが変わったときだけ行い、同じ (世代, サイズ) の再表示は何もしない。
+#[cfg(any(not(windows), test))]
 #[derive(Default)]
 pub(crate) struct LetterboxCache {
     scaled: ScaleCache,
@@ -203,6 +207,7 @@ pub(crate) struct LetterboxCache {
     pub(crate) zero_fills: u32,
 }
 
+#[cfg(any(not(windows), test))]
 impl LetterboxCache {
     #[cfg(test)]
     pub(crate) fn scales(&self) -> u32 {

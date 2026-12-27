@@ -10,6 +10,12 @@ pub struct ResidueScratch {
     single: Vec<Vec<f32>>,
 }
 
+struct DecodeTarget<'a> {
+    n: usize,
+    do_not_decode: &'a [bool],
+    out: &'a mut [Vec<f32>],
+}
+
 pub struct ResidueSetup {
     pub residue_type: u16,
     pub begin: u32,
@@ -80,49 +86,51 @@ impl ResidueSetup {
         })
     }
 
-    /// パケットデコード (8.6.2〜8.6.5)。`out[..ch]` の各ベクトルを長さ `n` にして結果を書き込む。
+    /// パケットデコード (8.6.2〜8.6.5)。`out` の各ベクトルを長さ `n` にして結果を書き込む。
     /// `do_not_decode[j]` が true のチャンネルはゼロベクトルのまま。
-    #[allow(clippy::too_many_arguments)]
     pub fn decode_into(
         &self,
         br: &mut BitReader,
         codebooks: &[Codebook],
-        ch: usize,
         n: usize,
         do_not_decode: &[bool],
         out: &mut [Vec<f32>],
         scratch: &mut ResidueScratch,
     ) -> Result<()> {
+        debug_assert_eq!(do_not_decode.len(), out.len());
         match self.residue_type {
             0 | 1 => self.decode_core(
                 br,
                 codebooks,
                 self.residue_type,
-                ch,
-                n,
-                do_not_decode,
-                out,
+                DecodeTarget {
+                    n,
+                    do_not_decode,
+                    out,
+                },
                 &mut scratch.classifications,
             ),
-            2 => self.decode_type2(br, codebooks, ch, n, do_not_decode, out, scratch),
+            2 => self.decode_type2(br, codebooks, n, do_not_decode, out, scratch),
             t => unreachable!("非対応の residue type: {t}"),
         }
     }
 
     /// residue type 0/1 共通のコアデコード (8.6.2)。`format` は 0 か 1。
-    #[allow(clippy::too_many_arguments)]
     fn decode_core(
         &self,
         br: &mut BitReader,
         codebooks: &[Codebook],
         format: u16,
-        ch: usize,
-        n: usize,
-        do_not_decode: &[bool],
-        out: &mut [Vec<f32>],
+        target: DecodeTarget<'_>,
         classifications: &mut Vec<u32>,
     ) -> Result<()> {
-        for v in &mut out[..ch] {
+        let DecodeTarget {
+            n,
+            do_not_decode,
+            out,
+        } = target;
+        let ch = out.len();
+        for v in out.iter_mut() {
             v.clear();
             v.resize(n, 0.0);
         }
@@ -205,18 +213,17 @@ impl ResidueSetup {
 
     /// residue type 2 (8.6.5): ch 本のベクトルをインターリーブして 1 本の長さ ch*n の
     /// ベクトルとして format 1 decode し、その後デインターリーブする。
-    #[allow(clippy::too_many_arguments)]
     fn decode_type2(
         &self,
         br: &mut BitReader,
         codebooks: &[Codebook],
-        ch: usize,
         n: usize,
         do_not_decode: &[bool],
         out: &mut [Vec<f32>],
         scratch: &mut ResidueScratch,
     ) -> Result<()> {
-        for v in &mut out[..ch] {
+        let ch = out.len();
+        for v in out.iter_mut() {
             v.clear();
             v.resize(n, 0.0);
         }
@@ -232,10 +239,11 @@ impl ResidueSetup {
             br,
             codebooks,
             1,
-            1,
-            interleaved_len,
-            &single_flag,
-            &mut scratch.single,
+            DecodeTarget {
+                n: interleaved_len,
+                do_not_decode: &single_flag,
+                out: &mut scratch.single[..1],
+            },
             &mut scratch.classifications,
         )?;
         let single = &scratch.single[0];

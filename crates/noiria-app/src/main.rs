@@ -57,12 +57,9 @@ use win32::WindowedParams;
 use x11::WindowedParams;
 
 struct Args {
-    game_path: String,
-    /// 位置引数でゲームパスが明示された場合のみ true。dist ビルドの既定パス探索
-    /// （exe 隣接 `game.pak`/`game/`）は false の場合だけ発動する（`dist` 未使用ビルドでは
-    /// 参照されない）。
-    #[cfg_attr(not(feature = "dist"), allow(dead_code))]
-    game_path_explicit: bool,
+    /// 位置引数でゲームパスが明示された場合のみ Some。未指定時は通常ビルドで `games/sample`、
+    /// `dist` ビルドでは exe 隣接の `game.pak`/`game/` を探索する。
+    game_path: Option<String>,
     autotest: Option<Duration>,
     autotest_out: std::path::PathBuf,
     /// `--autotest-script`: 指定するとヘッドレス実行になり、固定振付の代わりにこの DSL を実行する。
@@ -78,8 +75,7 @@ struct Args {
 }
 
 fn parse_args() -> Args {
-    let mut game_path = "games/sample".to_string();
-    let mut game_path_explicit = false;
+    let mut game_path = None;
     let mut autotest = None;
     let mut autotest_out = std::path::PathBuf::from("target/autotest");
     let mut engine = None;
@@ -143,15 +139,13 @@ fn parse_args() -> Args {
                 }
             }
             other => {
-                game_path = other.to_string();
-                game_path_explicit = true;
+                game_path = Some(other.to_string());
             }
         }
         i += 1;
     }
     Args {
         game_path,
-        game_path_explicit,
         autotest,
         autotest_out,
         autotest_script,
@@ -312,20 +306,28 @@ fn run() -> anyhow::Result<()> {
     #[cfg(all(not(feature = "dist"), not(feature = "dev-log")))]
     stderr_logger::init();
 
-    #[cfg_attr(not(feature = "dist"), allow(unused_mut))]
-    let mut args = parse_args();
-    #[cfg(feature = "dist")]
-    if !args.game_path_explicit {
-        args.game_path = dist_default_game_path().ok_or_else(|| {
-            anyhow::anyhow!(
-                "配布ゲームが見つかりません: exe と同じフォルダに game.pak または game フォルダを置いてください"
-            )
-        })?;
-    }
+    let args = parse_args();
+    let game_path = match args.game_path {
+        Some(path) => path,
+        None => {
+            #[cfg(feature = "dist")]
+            {
+                dist_default_game_path().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "配布ゲームが見つかりません: exe と同じフォルダに game.pak または game フォルダを置いてください"
+                    )
+                })?
+            }
+            #[cfg(not(feature = "dist"))]
+            {
+                "games/sample".to_string()
+            }
+        }
+    };
     if let Some(dir) = &args.save_dir {
         noiria_core::savedata::set_save_dir_override(dir.clone());
     }
-    let (game_dir, config) = GameDir::open(&args.game_path)?;
+    let (game_dir, config) = GameDir::open(&game_path)?;
     #[cfg(feature = "dist")]
     dist_logger.switch_to_game_log(&config.id);
     log::info!(
@@ -344,16 +346,19 @@ fn run() -> anyhow::Result<()> {
     let (audio_tx, audio_rx) = crossbeam_channel::unbounded();
     let audio_shared = Arc::new(AudioShared::default());
 
-    #[allow(clippy::too_many_arguments)]
+    struct EngineSync {
+        clock: Clock,
+        input_sync: bridge::InputSync,
+        tick_sync: bridge::TickSync,
+        pending_waits: bridge::PendingWaits,
+    }
+
     let make_ctx = |proxy: WakeSink,
                     input_rx: tokio::sync::mpsc::UnboundedReceiver<bridge::InputEvent>,
                     audio_tx: crossbeam_channel::Sender<AudioCmd>,
                     audio_shared: Arc<AudioShared>,
                     game_dir: GameDir,
-                    clock: Clock,
-                    input_sync: bridge::InputSync,
-                    tick_sync: bridge::TickSync,
-                    pending_waits: bridge::PendingWaits| script::EngineCtx {
+                    sync: EngineSync| script::EngineCtx {
         scene: scene.clone(),
         proxy,
         input_rx,
@@ -363,10 +368,10 @@ fn run() -> anyhow::Result<()> {
         game_dir,
         config: config.clone(),
         start,
-        clock,
-        input_sync,
-        tick_sync,
-        pending_waits,
+        clock: sync.clock,
+        input_sync: sync.input_sync,
+        tick_sync: sync.tick_sync,
+        pending_waits: sync.pending_waits,
         #[cfg(test)]
         op_log: None,
     };
@@ -396,10 +401,12 @@ fn run() -> anyhow::Result<()> {
             audio_tx,
             audio_shared,
             game_dir,
-            clock.clone(),
-            input_sync.clone(),
-            tick_sync.clone(),
-            pending_waits.clone(),
+            EngineSync {
+                clock: clock.clone(),
+                input_sync: input_sync.clone(),
+                tick_sync: tick_sync.clone(),
+                pending_waits: pending_waits.clone(),
+            },
         ));
         return headless::run_headless(headless::HeadlessParams {
             scene,
@@ -457,10 +464,12 @@ fn run() -> anyhow::Result<()> {
             audio_tx.clone(),
             audio_shared,
             game_dir,
-            Clock::Real,
-            bridge::InputSync::new(),
-            bridge::TickSync::new(),
-            bridge::PendingWaits::new(),
+            EngineSync {
+                clock: Clock::Real,
+                input_sync: bridge::InputSync::new(),
+                tick_sync: bridge::TickSync::new(),
+                pending_waits: bridge::PendingWaits::new(),
+            },
         ));
 
         let mut visible = true;
@@ -504,10 +513,12 @@ fn run() -> anyhow::Result<()> {
             audio_tx.clone(),
             audio_shared,
             game_dir,
-            Clock::Real,
-            bridge::InputSync::new(),
-            bridge::TickSync::new(),
-            bridge::PendingWaits::new(),
+            EngineSync {
+                clock: Clock::Real,
+                input_sync: bridge::InputSync::new(),
+                tick_sync: bridge::TickSync::new(),
+                pending_waits: bridge::PendingWaits::new(),
+            },
         ));
 
         x11::run_windowed(WindowedParams {

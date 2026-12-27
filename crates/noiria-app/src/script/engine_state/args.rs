@@ -73,6 +73,8 @@ pub(crate) struct ImageLoadOpts {
     pub(crate) grayscale: bool,
 }
 
+/// `[trans]` 引数。`[trans method=scroll]` の `stay`（stayfore|staynone|staybase）は
+/// KAG 互換のため受理して無視する（`Pixmap::scroll_from` は区別しない）。
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug))]
 #[cfg_attr(feature = "engine-v8", derive(Deserialize))]
@@ -88,12 +90,15 @@ pub(crate) struct TransArgs {
     /// [trans method=scroll]（W5）: 新ページが入ってくる辺（既定 left）。
     #[cfg_attr(feature = "engine-v8", serde(default))]
     pub(crate) from: Option<String>,
-    /// [trans method=scroll]（W5）: stayfore|staynone|staybase を受理するが、描画上は
-    /// 区別しない（`Pixmap::scroll_from` のコメント参照）。値自体は保持だけして未使用のため
-    /// dead_code を明示的に許可する。
-    #[cfg_attr(feature = "engine-v8", serde(default))]
-    #[allow(dead_code)]
-    pub(crate) stay: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AudioPlayOpts {
+    pub(crate) looping: bool,
+    pub(crate) volume: f64,
+    pub(crate) fade_in_ms: u32,
+    pub(crate) start_position_ms: f64,
+    pub(crate) start_paused: bool,
 }
 
 #[cfg(feature = "engine-v8")]

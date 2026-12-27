@@ -3,8 +3,6 @@
 //! 立ち絵と同じフラット塗り（限定パレット・大きな形・グラデは空の縦 1 方向のみ）。
 //! 光源方向と遠近を各シーンで一貫させる。各シーンは `bg/` 配下の 1 ファイルが 1 枚の絵を描く。
 
-#![allow(clippy::too_many_arguments)]
-
 use super::gfx::*;
 use image::RgbaImage;
 

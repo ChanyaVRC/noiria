@@ -57,10 +57,8 @@ impl Clock {
         }
     }
 
-    /// 通常実行（windowed/テスト）かどうか。`op_wait`（V8 版）が実時間スリープ
-    /// （`Clock::Real`、既存挙動）と仮想時刻の watch 起床待ち（`Clock::Virtual`）を
-    /// 選ぶのに使う。
-    #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
+    /// 通常実行（windowed/テスト）かどうか。実時間待機（`Clock::Real`）と仮想時刻の
+    /// 同期待機（`Clock::Virtual`）の切り替えに使う。
     pub(crate) fn is_real(&self) -> bool {
         matches!(self, Clock::Real)
     }
@@ -91,7 +89,7 @@ impl Clock {
     /// `tokio::time::sleep` を使うため、実際にはこの receiver は読まれない）。
     /// `subscribe()` は現在値を既読として始めるため、生成前の `advance()` を新しい
     /// `op_wait` が現在世代の通知として誤消費しない。
-    #[cfg_attr(not(feature = "engine-v8"), allow(dead_code))]
+    #[cfg(feature = "engine-v8")]
     pub(crate) fn watch_rx(&self) -> watch::Receiver<u64> {
         match self {
             Clock::Real => watch::channel(0u64).1,

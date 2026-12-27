@@ -67,10 +67,12 @@ fn draw_spark_glyph(img: &mut RgbaImage) {
     paint::aa_circle(img, cx, cy, 34.0, [255, 250, 235, 255]);
     paint::aa_rounded_rect_stroke(
         img,
-        cx - 66.0,
-        cy - 66.0,
-        132.0,
-        132.0,
+        paint::Rect {
+            x: cx - 66.0,
+            y: cy - 66.0,
+            w: 132.0,
+            h: 132.0,
+        },
         66.0,
         7.0,
         [140, 96, 30, 220],

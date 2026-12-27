@@ -515,7 +515,6 @@ impl EngineState {
     }
 
     /// 開いた動画ソースの再生スレッドを起動する（`video_play`/`video_play_prepared` 共用）。
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_video_playback(
         &mut self,
         id: u32,
