@@ -34,9 +34,11 @@ opt-level = 2
 
 # 配布ビルド専用プロファイル（W7）。`cargo build --profile dist --no-default-features
 # --features engine-tsint,dist -p noiria-app` で使う。release ベースに軽量化を追加。
-# 音声デコード・先読み・スクリプト実行・スレッドプールで catch_unwind によるパニック隔離を
-# 使うため、panic は既定の "unwind" を維持する。
+# dist はバイナリ軽量化を優先して panic="abort" を維持する（audio / ui_cache /
+# tsint_engine / codec::pool 内の catch_unwind は unwind ビルド［dev/test］での
+# パニック隔離用であり、dist ビルドでは捕捉せず即時終了する）。
 [profile.dist]
 inherits = "release"
 lto = "thin"
 strip = "symbols"
+panic = "abort"
