@@ -5,16 +5,14 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::mpsc::error::TryRecvError;
+use crossbeam_channel::TryRecvError;
 use tsint::Interpreter;
 use tsint::value::Value;
 use tsint::vm::{HostPromise, PumpState};
 
-use crate::bridge::{InputEvent, LockExt};
+use crate::bridge::{Doorbell, InputEvent, InputReceiver, TransNotify};
 use crate::script::engine_state::EngineState;
 
 use super::convert::{input_event_to_value, quit_event_value};
@@ -56,134 +54,49 @@ const TRANS_POLL: Duration = Duration::from_millis(50);
 /// 何も待っていなくても、未知の起床要因の取りこぼしがあっても止まらないための最長の眠り。
 const MAX_SLEEP: Duration = Duration::from_millis(500);
 
-/// 別スレッドから `drive` を起こす呼び鈴（立てたフラグは `wait` が消費するので、`wait` に入る前の `ring` も失われない）。
-struct Doorbell {
-    flag: std::sync::Mutex<bool>,
-    cv: std::sync::Condvar,
-}
-
-impl Doorbell {
-    fn new() -> Self {
-        Self {
-            flag: std::sync::Mutex::new(false),
-            cv: std::sync::Condvar::new(),
-        }
-    }
-
-    fn ring(&self) {
-        *self.flag.lock_unpoisoned() = true;
-        self.cv.notify_one();
-    }
-
-    fn wait(&self, timeout: Duration) {
-        let mut flag = self.flag.lock_unpoisoned();
-        if !*flag {
-            flag = self
-                .cv
-                .wait_timeout(flag, timeout)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
-        }
-        *flag = false;
-    }
-}
-
-#[derive(Default)]
-struct ForwardedInput {
-    events: VecDeque<InputEvent>,
-    closed: bool,
-}
-
 /// `drive` の入力の受け口。
 pub(super) enum Intake {
     /// ヘッドレス: 従来どおり `drive` が毎周 `try_recv` する（仮想クロックの決定論を保つため）。
-    Direct(UnboundedReceiver<InputEvent>),
-    /// 実時間: 入力チャンネルとトランジション完了通知を別スレッドで待ち、`Doorbell` で `drive` を起こす。
-    Forwarded(ForwardedIntake),
-}
-
-pub(super) struct ForwardedIntake {
-    shared: Arc<std::sync::Mutex<ForwardedInput>>,
-    bell: Arc<Doorbell>,
-    stop: Arc<tokio::sync::Notify>,
-    handle: Option<JoinHandle<()>>,
+    Direct(InputReceiver),
+    /// 実時間: `InputReceiver` と `TransNotify` が共有 `Doorbell` を鳴らし、`drive` を起こす。
+    Real {
+        rx: InputReceiver,
+        bell: Arc<Doorbell>,
+        trans_notify: TransNotify,
+    },
 }
 
 impl Intake {
-    pub(super) fn forwarded(
-        mut input_rx: UnboundedReceiver<InputEvent>,
-        trans_notify: Arc<tokio::sync::Notify>,
-    ) -> Self {
-        let shared = Arc::new(std::sync::Mutex::new(ForwardedInput::default()));
+    pub(super) fn real(rx: InputReceiver, trans_notify: TransNotify) -> Self {
         let bell = Arc::new(Doorbell::new());
-        let stop = Arc::new(tokio::sync::Notify::new());
-        let thread_ctx = (shared.clone(), bell.clone(), stop.clone());
-        let handle = std::thread::Builder::new()
-            .name("noiria-tsint-wake".into())
-            .spawn(move || {
-                let (shared, bell, stop) = thread_ctx;
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
-                    shared.lock_unpoisoned().closed = true;
-                    bell.ring();
-                    return;
-                };
-                rt.block_on(async {
-                    let mut input_open = true;
-                    loop {
-                        tokio::select! {
-                            ev = input_rx.recv(), if input_open => {
-                                let mut s = shared.lock_unpoisoned();
-                                match ev {
-                                    Some(ev) => s.events.push_back(ev),
-                                    None => {
-                                        s.closed = true;
-                                        input_open = false;
-                                    }
-                                }
-                                drop(s);
-                                bell.ring();
-                            }
-                            () = trans_notify.notified() => bell.ring(),
-                            () = stop.notified() => break,
-                        }
-                    }
-                });
-            })
-            .ok();
-        Intake::Forwarded(ForwardedIntake {
-            shared,
+        rx.attach_bell(Arc::clone(&bell));
+        trans_notify.attach_bell(Some(Arc::clone(&bell)));
+        Intake::Real {
+            rx,
             bell,
-            stop,
-            handle,
-        })
+            trans_notify,
+        }
     }
 
     /// 届いている入力を `pending.input_buffer` へ移す。
     fn drain(&mut self, pending: &Rc<RefCell<PendingOps>>) {
-        match self {
-            Intake::Direct(rx) => loop {
-                match rx.try_recv() {
-                    Ok(ev) => pending.borrow_mut().input_buffer.push_back(ev),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        pending.borrow_mut().input_closed = true;
-                        break;
-                    }
-                }
-            },
-            Intake::Forwarded(f) => {
-                let mut s = f.shared.lock_unpoisoned();
-                let mut p = pending.borrow_mut();
-                p.input_buffer.append(&mut s.events);
-                if s.closed {
-                    p.input_closed = true;
+        let rx = match self {
+            Intake::Direct(rx) | Intake::Real { rx, .. } => rx,
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => pending.borrow_mut().input_buffer.push_back(ev),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    pending.borrow_mut().input_closed = true;
+                    break;
                 }
             }
         }
     }
 
     /// 次に起きるまで眠る。`Direct` は `TickSync` の Condvar で tick 要求/入力通知を即座に受け、
-    /// `Forwarded` は期限か呼び鈴まで眠る。
+    /// `Real` は期限か呼び鈴まで眠る。
     fn sleep(
         &self,
         timeout: Option<Duration>,
@@ -200,16 +113,15 @@ impl Intake {
                     t.max(Duration::from_millis(1)),
                 );
             }
-            Intake::Forwarded(f) => f.bell.wait(timeout.unwrap_or(MAX_SLEEP).min(MAX_SLEEP)),
+            Intake::Real { bell, .. } => bell.wait(timeout.unwrap_or(MAX_SLEEP).min(MAX_SLEEP)),
         }
     }
 }
 
-impl Drop for ForwardedIntake {
+impl Drop for Intake {
     fn drop(&mut self) {
-        self.stop.notify_one();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Intake::Real { trans_notify, .. } = self {
+            trans_notify.attach_bell(None);
         }
     }
 }

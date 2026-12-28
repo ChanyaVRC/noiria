@@ -167,6 +167,10 @@ pub struct PackReport {
     pub flac_converted_count: usize,
     /// W9: 上記の採用によって削減できた合計バイト数（元 WAV − flac blob サイズの総和）。
     pub flac_bytes_saved: u64,
+    /// 完全同一データ（同じ codec・格納バイト列・元長・CRC32）のエントリでデータ本体を共有した件数。
+    pub dedup_count: usize,
+    /// 上記の重複排除によって削減できた格納バイト数の総和。
+    pub dedup_bytes_saved: u64,
 }
 
 #[derive(Clone)]
@@ -254,15 +258,27 @@ pub fn build_with_special_codec(
     // 溜めてから最後にコピーするとピークメモリが pak の約 2 倍になる）。ヘッダは最後に埋める。
     let mut out = vec![0u8; HEADER_LEN];
     let mut index_entries: Vec<(String, IndexEntry)> = Vec::with_capacity(entries.len());
+    // (codec, plain_len, crc32) -> 既に out へ書き込んだ span の一覧。
+    // 同一平文に対して同じ span・entry_id を共有するため、異なる平文間での nonce 再利用は起きない。
+    #[derive(Clone, Copy)]
+    struct StoredSpan {
+        offset: u64,
+        stored_len: u64,
+        entry_id: u64,
+    }
+    let mut dedup_map: HashMap<(u8, u64, u32), Vec<StoredSpan>> = HashMap::new();
     let mut codec_stored_count = 0usize;
     let mut codec_deflate_count = 0usize;
     let mut codec_wav_flac_count = 0usize;
     let mut flac_bytes_saved = 0u64;
     let mut total_plain_len = 0u64;
+    let mut dedup_count = 0usize;
+    let mut dedup_bytes_saved = 0u64;
 
     for (entry_id, (path, plain)) in entries.into_iter().enumerate() {
         let entry_id = entry_id as u64;
-        total_plain_len += plain.len() as u64;
+        let plain_len = plain.len() as u64;
+        total_plain_len += plain_len;
         let crc = crate::crc32::crc32(&plain);
         let (codec, stored_bytes) = match special(&path, &plain) {
             Some(r) => r,
@@ -277,20 +293,49 @@ pub fn build_with_special_codec(
             }
             _ => unreachable!("special/compress_for_entry は 0/1/2 以外を返さない"),
         }
-        let mut cipher = stored_bytes;
-        format.apply_keystream(key, &format.entry_nonce(entry_id), 0, &mut cipher);
-        let offset = out.len() as u64;
-        let stored_len = cipher.len() as u64;
-        out.extend_from_slice(&cipher);
+        let stored_len = stored_bytes.len() as u64;
+        let shared = dedup_map
+            .get(&(codec, plain_len, crc))
+            .and_then(|candidates| {
+                candidates.iter().copied().find(|span| {
+                    if span.stored_len != stored_len {
+                        return false;
+                    }
+                    let mut probe = stored_bytes.clone();
+                    format.apply_keystream(key, &format.entry_nonce(span.entry_id), 0, &mut probe);
+                    let start = span.offset as usize;
+                    let end = (span.offset + span.stored_len) as usize;
+                    probe.as_slice() == &out[start..end]
+                })
+            });
+        let (offset, final_entry_id) = if let Some(span) = shared {
+            dedup_count += 1;
+            dedup_bytes_saved += stored_len;
+            (span.offset, span.entry_id)
+        } else {
+            let mut cipher = stored_bytes;
+            format.apply_keystream(key, &format.entry_nonce(entry_id), 0, &mut cipher);
+            let offset = out.len() as u64;
+            out.extend_from_slice(&cipher);
+            dedup_map
+                .entry((codec, plain_len, crc))
+                .or_default()
+                .push(StoredSpan {
+                    offset,
+                    stored_len,
+                    entry_id,
+                });
+            (offset, entry_id)
+        };
         index_entries.push((
             path,
             IndexEntry {
                 offset,
                 stored_len,
-                plain_len: plain.len() as u64,
+                plain_len,
                 codec,
                 crc32: crc,
-                entry_id,
+                entry_id: final_entry_id,
             },
         ));
     }
@@ -334,6 +379,8 @@ pub fn build_with_special_codec(
         webp_bytes_saved: 0,
         flac_converted_count: codec_wav_flac_count,
         flac_bytes_saved,
+        dedup_count,
+        dedup_bytes_saved,
     };
     (out, report)
 }
@@ -1964,6 +2011,45 @@ mod tests {
         }
         for h in handles {
             h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn build_with_special_codec_deduplicates_identical_entries_for_npk1_and_npk2() {
+        let key = test_key();
+        let img: Vec<u8> = (0..4096usize).map(|i| (i * 31 % 256) as u8).collect();
+        let script = "重複するシナリオ本文\n".repeat(200).into_bytes();
+        let unique = b"unique-payload".to_vec();
+
+        for format in [PakFormat::Npk1, PakFormat::Npk2] {
+            let (dedup_pak, report) = build_with_special_codec(
+                vec![
+                    ("bg/a.png".into(), img.clone()),
+                    ("bg/b.png".into(), img.clone()),
+                    ("scenario/1.ks".into(), script.clone()),
+                    ("scenario/2.ks".into(), script.clone()),
+                    ("other.txt".into(), unique.clone()),
+                ],
+                &key,
+                format,
+                |_, _| None,
+            );
+            assert_eq!(report.entry_count, 5);
+            assert_eq!(report.dedup_count, 2, "{format:?}");
+            assert!(report.dedup_bytes_saved >= img.len() as u64, "{format:?}");
+            assert!(
+                dedup_pak.len() < img.len() * 2,
+                "{format:?}: dedup must shrink pak below 2x image size (got {})",
+                dedup_pak.len()
+            );
+
+            let pak = Pak::open(dedup_pak, &key).unwrap();
+            assert_eq!(pak.format(), format);
+            assert_eq!(pak.read("bg/a.png").unwrap(), img);
+            assert_eq!(pak.read("bg/b.png").unwrap(), img);
+            assert_eq!(pak.read("scenario/1.ks").unwrap(), script);
+            assert_eq!(pak.read("scenario/2.ks").unwrap(), script);
+            assert_eq!(pak.read("other.txt").unwrap(), unique);
         }
     }
 }

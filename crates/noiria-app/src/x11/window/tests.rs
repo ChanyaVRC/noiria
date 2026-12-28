@@ -12,7 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::unbounded;
-use tokio::sync::{Notify, mpsc::unbounded_channel};
+
+use crate::bridge::{InputReceiver, TransNotify, input_channel};
 
 use super::super::{conn, proto};
 use super::{WindowedParams, intern, run_windowed};
@@ -159,8 +160,8 @@ fn client_message_wm_delete_window_forwards_window_close_then_forces_quit() {
     wait_for_clean_root(&display);
 
     let scene = Arc::new(Mutex::new(noiria_core::scene::Scene::new(320, 240)));
-    let (input_tx, mut input_rx) = unbounded_channel();
-    let trans_notify = Arc::new(Notify::new());
+    let (input_tx, mut input_rx) = input_channel();
+    let trans_notify = TransNotify::new();
     let (_user_tx, user_rx) = unbounded();
     let start = Instant::now();
 
@@ -228,8 +229,8 @@ fn net_wm_icon_property_matches_app_icon() {
     wait_for_clean_root(&display);
 
     let scene = Arc::new(Mutex::new(noiria_core::scene::Scene::new(320, 240)));
-    let (input_tx, _input_rx) = unbounded_channel();
-    let trans_notify = Arc::new(Notify::new());
+    let (input_tx, _input_rx) = input_channel();
+    let trans_notify = TransNotify::new();
     let (_user_tx, user_rx) = unbounded();
     let start = Instant::now();
 
@@ -413,9 +414,8 @@ fn games_sample_smoke_with_screenshot() {
 // ---- ウィンドウスケーリング / フルスクリーン / キー入力（合成イベント）----
 
 use crate::bridge::InputEvent;
-use tokio::sync::mpsc::UnboundedReceiver;
 
-fn recv_input(rx: &mut UnboundedReceiver<InputEvent>) -> InputEvent {
+fn recv_input(rx: &mut InputReceiver) -> InputEvent {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         if let Ok(ev) = rx.try_recv() {
@@ -429,7 +429,7 @@ fn recv_input(rx: &mut UnboundedReceiver<InputEvent>) -> InputEvent {
     }
 }
 
-fn assert_no_input(rx: &mut UnboundedReceiver<InputEvent>) {
+fn assert_no_input(rx: &mut InputReceiver) {
     thread::sleep(Duration::from_millis(200));
     assert!(rx.try_recv().is_err(), "想定外の InputEvent が届いています");
 }
@@ -487,7 +487,7 @@ fn find_keycode(display: &str, keysym: u32) -> u8 {
 struct Running {
     handle: thread::JoinHandle<anyhow::Result<()>>,
     wid: u32,
-    input_rx: UnboundedReceiver<InputEvent>,
+    input_rx: InputReceiver,
     c: proto::XConn,
 }
 
@@ -505,7 +505,7 @@ fn spawn_red_window(display: &str) -> Running {
     }
     scene.bump();
     let scene = Arc::new(Mutex::new(scene));
-    let (input_tx, input_rx) = unbounded_channel();
+    let (input_tx, input_rx) = input_channel();
     let (_user_tx, user_rx) = unbounded();
     let params = WindowedParams {
         title: "noiria x11 scale test".to_string(),
@@ -513,7 +513,7 @@ fn spawn_red_window(display: &str) -> Running {
         game_h: 240,
         scene,
         input_tx,
-        trans_notify: Arc::new(Notify::new()),
+        trans_notify: TransNotify::new(),
         start: Instant::now(),
         user_rx,
         icon: crate::icon::AppIcon::from_optional_png(None),

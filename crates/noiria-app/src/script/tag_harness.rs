@@ -44,9 +44,8 @@ use noiria_core::assets::{GameDir, save_png};
 use noiria_core::audio::AudioShared;
 use noiria_core::pixmap::Pixmap;
 use noiria_core::scene::Scene;
-use tokio::sync::Notify;
 
-use crate::bridge::{InputEvent, SharedScene, UserEvent, WakeSink};
+use crate::bridge::{InputEvent, SharedScene, TransNotify, UserEvent, WakeSink, input_channel};
 use crate::script::EngineCtx;
 use crate::script::engine_state::SharedOpLog;
 
@@ -293,14 +292,14 @@ fn run_engine_steps(engine: Engine, ks_body: &str, setup: Setup, steps: &[Step])
         config.width,
         config.height,
     )));
-    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_channel();
 
     let (user_tx, user_rx): (_, Receiver<UserEvent>) = unbounded();
     let (audio_tx, audio_rx) = unbounded();
     drop(audio_rx); // ヘッドレス: オーディオスレッドは起動しない（W2 の既存方針と同じ）
 
     let op_log: SharedOpLog = Arc::new(Mutex::new(Vec::new()));
-    let trans_notify = Arc::new(Notify::new());
+    let trans_notify = TransNotify::new();
 
     let ctx = EngineCtx {
         scene: scene.clone(),

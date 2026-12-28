@@ -1,5 +1,6 @@
 //! スレッド間ブリッジ: メイン(Win32) ⇔ スクリプト(V8) ⇔ オーディオ。
 
+use std::collections::VecDeque;
 #[cfg(feature = "engine-v8")]
 use std::mem::DropGuard;
 #[cfg(windows)]
@@ -134,6 +135,231 @@ pub(crate) struct InputEvent {
     pub(crate) delta: Option<f64>,
     /// アプリ起動からのミリ秒
     pub(crate) t: f64,
+}
+
+/// 別スレッドから同期イベントループを起こす呼び鈴（立てたフラグは `wait` が消費するので、`wait` に入る前の `ring` も失われない）。
+#[cfg(feature = "engine-tsint")]
+pub(crate) struct Doorbell {
+    flag: Mutex<bool>,
+    cv: Condvar,
+}
+
+#[cfg(feature = "engine-tsint")]
+impl Doorbell {
+    pub(crate) fn new() -> Self {
+        Self {
+            flag: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn ring(&self) {
+        *self.flag.lock_unpoisoned() = true;
+        self.cv.notify_one();
+    }
+
+    pub(crate) fn wait(&self, timeout: Duration) {
+        let mut flag = self.flag.lock_unpoisoned();
+        if !*flag {
+            flag = self
+                .cv
+                .wait_timeout(flag, timeout)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        *flag = false;
+    }
+}
+
+#[derive(Default)]
+struct TransNotifyInner {
+    #[cfg(feature = "engine-tsint")]
+    bell: Mutex<Option<Arc<Doorbell>>>,
+    #[cfg(feature = "engine-v8")]
+    v8: tokio::sync::Notify,
+}
+
+/// トランジション完了通知。描画ループからスクリプト側（V8 / tsint）を起こす。
+#[derive(Clone, Default)]
+pub(crate) struct TransNotify(Arc<TransNotifyInner>);
+
+impl TransNotify {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn notify_waiters(&self) {
+        #[cfg(feature = "engine-tsint")]
+        {
+            let bell = self.0.bell.lock_unpoisoned().clone();
+            if let Some(bell) = bell {
+                bell.ring();
+            }
+        }
+        #[cfg(feature = "engine-v8")]
+        self.0.v8.notify_waiters();
+    }
+
+    #[cfg(feature = "engine-tsint")]
+    pub(crate) fn attach_bell(&self, bell: Option<Arc<Doorbell>>) {
+        *self.0.bell.lock_unpoisoned() = bell;
+    }
+
+    #[cfg(feature = "engine-v8")]
+    pub(crate) async fn notified(&self) {
+        self.0.v8.notified().await;
+    }
+}
+
+struct InputQueue {
+    events: VecDeque<InputEvent>,
+    tx_open: bool,
+    rx_alive: bool,
+    #[cfg(feature = "engine-tsint")]
+    bell: Option<Arc<Doorbell>>,
+}
+
+struct InputInner {
+    state: Mutex<InputQueue>,
+    #[cfg(feature = "engine-v8")]
+    v8_notify: tokio::sync::Notify,
+}
+
+/// メイン/ウィンドウ側からスクリプトスレッドへ入力イベントを送る送信口。
+pub(crate) struct InputSender {
+    inner: Arc<InputInner>,
+}
+
+/// スクリプトスレッド側の入力イベント受信口。
+pub(crate) struct InputReceiver {
+    inner: Arc<InputInner>,
+}
+
+pub(crate) fn input_channel() -> (InputSender, InputReceiver) {
+    let inner = Arc::new(InputInner {
+        state: Mutex::new(InputQueue {
+            events: VecDeque::new(),
+            tx_open: true,
+            rx_alive: true,
+            #[cfg(feature = "engine-tsint")]
+            bell: None,
+        }),
+        #[cfg(feature = "engine-v8")]
+        v8_notify: tokio::sync::Notify::new(),
+    });
+    (
+        InputSender {
+            inner: Arc::clone(&inner),
+        },
+        InputReceiver { inner },
+    )
+}
+
+impl InputSender {
+    pub(crate) fn send(&self, ev: InputEvent) -> Result<(), InputEvent> {
+        #[cfg(feature = "engine-tsint")]
+        let bell;
+        {
+            let mut q = self.inner.state.lock_unpoisoned();
+            if !q.rx_alive {
+                return Err(ev);
+            }
+            q.events.push_back(ev);
+            #[cfg(feature = "engine-tsint")]
+            {
+                bell = q.bell.clone();
+            }
+        }
+        #[cfg(feature = "engine-tsint")]
+        if let Some(bell) = bell {
+            bell.ring();
+        }
+        #[cfg(feature = "engine-v8")]
+        self.inner.v8_notify.notify_one();
+        Ok(())
+    }
+
+    #[cfg(any(windows, unix, test))]
+    pub(crate) fn is_closed(&self) -> bool {
+        !self.inner.state.lock_unpoisoned().rx_alive
+    }
+}
+
+impl Drop for InputSender {
+    fn drop(&mut self) {
+        #[cfg(feature = "engine-tsint")]
+        let bell;
+        {
+            let mut q = self.inner.state.lock_unpoisoned();
+            q.tx_open = false;
+            #[cfg(feature = "engine-tsint")]
+            {
+                bell = q.bell.clone();
+            }
+        }
+        #[cfg(feature = "engine-tsint")]
+        if let Some(bell) = bell {
+            bell.ring();
+        }
+        #[cfg(feature = "engine-v8")]
+        self.inner.v8_notify.notify_one();
+    }
+}
+
+impl InputReceiver {
+    #[cfg(any(feature = "engine-tsint", test))]
+    pub(crate) fn try_recv(&self) -> Result<InputEvent, crossbeam_channel::TryRecvError> {
+        let mut q = self.inner.state.lock_unpoisoned();
+        if let Some(ev) = q.events.pop_front() {
+            Ok(ev)
+        } else if !q.tx_open {
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        } else {
+            Err(crossbeam_channel::TryRecvError::Empty)
+        }
+    }
+
+    #[cfg(feature = "engine-tsint")]
+    pub(crate) fn attach_bell(&self, bell: Arc<Doorbell>) {
+        let should_ring = {
+            let mut q = self.inner.state.lock_unpoisoned();
+            let ready = !q.events.is_empty() || !q.tx_open;
+            q.bell = Some(Arc::clone(&bell));
+            ready
+        };
+        if should_ring {
+            bell.ring();
+        }
+    }
+
+    #[cfg(feature = "engine-v8")]
+    pub(crate) async fn recv(&mut self) -> Option<InputEvent> {
+        loop {
+            let mut notified = std::pin::pin!(self.inner.v8_notify.notified());
+            notified.as_mut().enable();
+            {
+                let mut q = self.inner.state.lock_unpoisoned();
+                if let Some(ev) = q.events.pop_front() {
+                    return Some(ev);
+                }
+                if !q.tx_open {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for InputReceiver {
+    fn drop(&mut self) {
+        let mut q = self.inner.state.lock_unpoisoned();
+        q.rx_alive = false;
+        #[cfg(feature = "engine-tsint")]
+        {
+            q.bell = None;
+        }
+    }
 }
 
 /// ヘッドレス（`--autotest`）専用: headless.rs のフレームループとスクリプトスレッドの
@@ -554,6 +780,65 @@ mod tests {
         assert!(sync.completed_generation() < current);
         sync.react(current);
         assert_eq!(sync.completed_generation(), current);
+    }
+
+    #[test]
+    fn input_channel_tracks_close_and_wakes_doorbell() {
+        let (tx, rx) = super::input_channel();
+        assert!(!tx.is_closed());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
+
+        #[cfg(feature = "engine-tsint")]
+        let bell = std::sync::Arc::new(super::Doorbell::new());
+        #[cfg(feature = "engine-tsint")]
+        rx.attach_bell(std::sync::Arc::clone(&bell));
+
+        tx.send(super::InputEvent {
+            kind: "click",
+            x: 1.0,
+            y: 2.0,
+            button: Some("left"),
+            key: None,
+            delta: None,
+            t: 3.0,
+        })
+        .unwrap();
+        #[cfg(feature = "engine-tsint")]
+        {
+            let t0 = std::time::Instant::now();
+            bell.wait(std::time::Duration::from_secs(2));
+            assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+        }
+
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.kind, "click");
+        drop(rx);
+        assert!(tx.is_closed());
+        assert!(
+            tx.send(super::InputEvent {
+                kind: "click",
+                x: 0.0,
+                y: 0.0,
+                button: None,
+                key: None,
+                delta: None,
+                t: 0.0,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn input_channel_reports_disconnected_after_sender_drop() {
+        let (tx, rx) = super::input_channel();
+        drop(tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        ));
     }
 }
 

@@ -165,7 +165,7 @@ fn run_script_counted(ctx: EngineCtx, wakes: Option<&AtomicU64>) -> Result<(), S
             let real = es.borrow().clock.is_real();
             let trans_notify = es.borrow().trans_notify.clone();
             let intake = if real {
-                Intake::forwarded(input_rx, trans_notify)
+                Intake::real(input_rx, trans_notify)
             } else {
                 Intake::Direct(input_rx)
             };

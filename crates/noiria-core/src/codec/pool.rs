@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
-/// 呼び出し元を含めた最大並列度。pak の画像は 4 ストリップなので、それを超える分は使わない。
-const MAX_PARALLELISM: usize = 8;
+/// 呼び出し元を含めた最大並列度。
+pub(crate) const MAX_PARALLELISM: usize = 8;
 
 /// `call(data, i)` で `f(i)` を呼ぶ、型を消した仕事。
 struct Job {

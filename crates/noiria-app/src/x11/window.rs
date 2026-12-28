@@ -8,18 +8,18 @@
 //! サーバ側拡縮が無いので `viewport::LetterboxCache`（Win32 と共通の `scale_bilinear`）で CPU 拡縮してから PutImage）、
 //! F11 / Alt+Enter で `_NET_WM_STATE_FULLSCREEN`（WM へ root 経由で依頼）、オートリピート
 //! 抑止、keyup、閉じる操作の `WindowClose` 転送と 2 秒の強制終了猶予。
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::Select;
 use noiria_core::compose::ComposeBufs;
-use tokio::sync::Notify;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::{conn, keymap, proto};
-use crate::bridge::{InputEvent, SharedScene, UserEvent, frame_wait, lock_scene, needs_redraw};
+use crate::bridge::{
+    InputEvent, InputSender, SharedScene, TransNotify, UserEvent, frame_wait, lock_scene,
+    needs_redraw,
+};
 use crate::icon::AppIcon;
 use crate::input::{self, CloseGate, KeyAct, KeyEv, KeyTracker, RepeatFilter};
 use crate::viewport::{self, LetterboxCache, Viewport};
@@ -39,8 +39,8 @@ pub(crate) struct WindowedParams {
     pub(crate) game_w: u32,
     pub(crate) game_h: u32,
     pub(crate) scene: SharedScene,
-    pub(crate) input_tx: UnboundedSender<InputEvent>,
-    pub(crate) trans_notify: Arc<Notify>,
+    pub(crate) input_tx: InputSender,
+    pub(crate) trans_notify: TransNotify,
     pub(crate) start: Instant,
     pub(crate) user_rx: crossbeam_channel::Receiver<UserEvent>,
     /// ウィンドウ/タスクバーアイコン（ゲーム側 icon.png、無ければエンジン既定）。
@@ -271,7 +271,7 @@ impl View {
         self.start.elapsed().as_secs_f64() * 1000.0
     }
 
-    fn send(&self, tx: &UnboundedSender<InputEvent>, kind: &'static str, key: String) {
+    fn send(&self, tx: &InputSender, kind: &'static str, key: String) {
         let (x, y) = self.to_game(self.cursor.0, self.cursor.1);
         let _ = tx.send(InputEvent {
             kind,
@@ -593,7 +593,7 @@ pub(crate) fn run_windowed(p: WindowedParams) -> Result<()> {
 fn handle_key_down(
     v: &mut View,
     km: &keymap::Keymap,
-    tx: &UnboundedSender<InputEvent>,
+    tx: &InputSender,
     c: &mut proto::XConn,
     ids: &Ids,
     setup: &conn::Setup,
@@ -614,7 +614,7 @@ fn handle_key_down(
     }
 }
 
-fn handle_key_up(v: &mut View, km: &keymap::Keymap, tx: &UnboundedSender<InputEvent>, keycode: u8) {
+fn handle_key_up(v: &mut View, km: &keymap::Keymap, tx: &InputSender, keycode: u8) {
     if let Some(key) = keymap::to_input_key(km.keysym(keycode, 0))
         && input::is_keyup_tracked(&key)
         && v.keys.release(&key)

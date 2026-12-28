@@ -24,12 +24,12 @@ fn make_engine_state(dir: &std::path::Path) -> EngineState {
     let (user_tx, _user_rx) = unbounded();
     let (audio_tx, audio_rx) = unbounded();
     drop(audio_rx);
-    let (_input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_input_tx, input_rx) = crate::bridge::input_channel();
     EngineState::from_ctx(crate::script::EngineCtx {
         scene: Arc::new(Mutex::new(Scene::new(64, 64))),
         proxy: WakeSink::Channel(user_tx),
         input_rx,
-        trans_notify: Arc::new(Notify::new()),
+        trans_notify: TransNotify::new(),
         audio_tx,
         audio_shared: Arc::new(AudioShared::default()),
         game_dir,
@@ -2003,5 +2003,77 @@ fn layer_panel_rejects_oversized_dims_and_text_style_clamps_outline_width() {
         }),
     )
     .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn screenshot_writes_atomically_and_invalidates_thumb_cache() {
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id = format!("noiria-shot-cache-{}-{ns}", std::process::id());
+    let dir = std::env::temp_dir().join(&id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("game.json"),
+        format!(r#"{{"title":"t","id":"{id}","main":"main.ts"}}"#),
+    )
+    .unwrap();
+
+    let es = make_engine_state(&dir);
+    let bg = es.layer_new("image").unwrap();
+    es.layer_set_props(
+        bg,
+        "fore",
+        LayerProps {
+            visible: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let thumb_layer = es.layer_new("image").unwrap();
+    let slot = "shot0";
+
+    // 1 回目: 赤一色で screenshot し、layer_load_save_thumb_sized でキャッシュを温める。
+    es.layer_fill(bg, "fore", 64, 64, [255, 0, 0, 255]).unwrap();
+    es.screenshot(slot).unwrap();
+    let thumb_path = savedata::thumb_path(&id, slot).unwrap();
+    assert!(!thumb_path.with_extension("png.tmp").exists());
+    es.layer_load_save_thumb_sized(thumb_layer, "back", slot, 16, 16)
+        .unwrap();
+    {
+        let scene = es.scene.lock().unwrap();
+        let px = scene
+            .layer(Page::Back, thumb_layer)
+            .unwrap()
+            .pixmap
+            .as_ref()
+            .unwrap();
+        assert_eq!(&px.data[0..4], &[255, 0, 0, 255]);
+    }
+
+    // 2 回目: 同一寸法・同一秒内で緑一色へ上書きする（サイズ・mtime が一致し得る条件）。
+    es.layer_fill(bg, "fore", 64, 64, [0, 255, 0, 255]).unwrap();
+    es.screenshot(slot).unwrap();
+    assert!(!thumb_path.with_extension("png.tmp").exists());
+
+    // キャッシュが無効化されており、新しい緑のサムネイルが読めること。
+    es.layer_load_save_thumb_sized(thumb_layer, "back", slot, 16, 16)
+        .unwrap();
+    let scene = es.scene.lock().unwrap();
+    let px = scene
+        .layer(Page::Back, thumb_layer)
+        .unwrap()
+        .pixmap
+        .as_ref()
+        .unwrap();
+    assert_eq!(&px.data[0..4], &[0, 255, 0, 255]);
+    drop(scene);
+
+    let _ = savedata::delete_slot(&id, slot);
+    if let Ok(sdir) = savedata::save_dir(&id) {
+        let _ = std::fs::remove_dir_all(sdir.parent().unwrap_or(&sdir));
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

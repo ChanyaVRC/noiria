@@ -45,10 +45,10 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 use noiria_core::assets::{GameConfig, GameDir};
 use noiria_core::audio::{AudioCmd, AudioShared};
-use tokio::sync::Notify;
-use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::bridge::{InputEvent, InputSync, PendingWaits, SharedScene, TickSync, WakeSink};
+use crate::bridge::{
+    InputReceiver, InputSync, PendingWaits, SharedScene, TickSync, TransNotify, WakeSink,
+};
 use crate::clock::Clock;
 
 #[cfg(feature = "engine-v8")]
@@ -97,8 +97,8 @@ impl Wake for DrainWake {
 pub(crate) struct EngineCtx {
     pub(crate) scene: SharedScene,
     pub(crate) proxy: WakeSink,
-    pub(crate) input_rx: UnboundedReceiver<InputEvent>,
-    pub(crate) trans_notify: Arc<Notify>,
+    pub(crate) input_rx: InputReceiver,
+    pub(crate) trans_notify: TransNotify,
     pub(crate) audio_tx: Sender<AudioCmd>,
     pub(crate) audio_shared: Arc<AudioShared>,
     pub(crate) game_dir: GameDir,
@@ -813,7 +813,7 @@ assertEq(resolvePimageClip({{}}), null, "どちらも無指定なら null（全�
 
         let (game_dir, config) = noiria_core::assets::GameDir::open(dir.clone())?;
         let scene: SharedScene = Arc::new(Mutex::new(Scene::new(64, 64)));
-        let (_input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = crate::bridge::input_channel();
         let (user_tx, _user_rx) = unbounded();
         let (audio_tx, audio_rx) = unbounded();
         drop(audio_rx);
@@ -822,7 +822,7 @@ assertEq(resolvePimageClip({{}}), null, "どちらも無指定なら null（全�
             scene: scene.clone(),
             proxy: WakeSink::Channel(user_tx),
             input_rx,
-            trans_notify: Arc::new(Notify::new()),
+            trans_notify: TransNotify::new(),
             audio_tx,
             audio_shared: Arc::new(AudioShared::default()),
             game_dir,
@@ -925,7 +925,7 @@ ops.op_quit();
         let (game_dir, config) = noiria_core::assets::GameDir::open(dir.clone())?;
 
         let scene: SharedScene = Arc::new(Mutex::new(Scene::new(64, 64)));
-        let (_input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = crate::bridge::input_channel();
         let (user_tx, _user_rx) = unbounded();
         let (audio_tx, audio_rx) = unbounded();
         drop(audio_rx);
@@ -934,7 +934,7 @@ ops.op_quit();
             scene: scene.clone(),
             proxy: WakeSink::Channel(user_tx),
             input_rx,
-            trans_notify: Arc::new(Notify::new()),
+            trans_notify: TransNotify::new(),
             audio_tx,
             audio_shared: Arc::new(AudioShared::default()),
             game_dir,
@@ -1019,7 +1019,7 @@ ops.op_quit();
         let (game_dir, config) = noiria_core::assets::GameDir::open(dir.clone())?;
 
         let scene: SharedScene = Arc::new(Mutex::new(Scene::new(64, 64)));
-        let (_input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = crate::bridge::input_channel();
         let (user_tx, _user_rx) = unbounded();
         let (audio_tx, audio_rx) = unbounded();
         drop(audio_rx);
@@ -1028,7 +1028,7 @@ ops.op_quit();
             scene: scene.clone(),
             proxy: WakeSink::Channel(user_tx),
             input_rx,
-            trans_notify: Arc::new(Notify::new()),
+            trans_notify: TransNotify::new(),
             audio_tx,
             audio_shared: Arc::new(AudioShared::default()),
             game_dir,
@@ -1133,7 +1133,7 @@ ops.op_quit();
 
         let (game_dir, config) = noiria_core::assets::GameDir::open(dir.clone())?;
         let scene: SharedScene = Arc::new(Mutex::new(Scene::new(64, 64)));
-        let (_input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = crate::bridge::input_channel();
         let (user_tx, user_rx) = unbounded();
         let (audio_tx, audio_rx) = unbounded();
         drop(audio_rx);
@@ -1147,7 +1147,7 @@ ops.op_quit();
             scene: scene.clone(),
             proxy: WakeSink::Channel(user_tx),
             input_rx,
-            trans_notify: Arc::new(Notify::new()),
+            trans_notify: TransNotify::new(),
             audio_tx,
             audio_shared: Arc::new(AudioShared::default()),
             game_dir,

@@ -9,13 +9,11 @@ use anyhow::Result;
 use crossbeam_channel::Receiver;
 use noiria_core::assets::save_png;
 use noiria_core::compose::ComposeBufs;
-use std::sync::Arc;
-use tokio::sync::Notify;
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::autotest_script::{Button, Runner, Step};
 use crate::bridge::{
-    InputEvent, InputSync, LockExt, PendingWaits, SharedScene, TickSync, UserEvent,
+    InputEvent, InputSender, InputSync, LockExt, PendingWaits, SharedScene, TickSync, TransNotify,
+    UserEvent,
 };
 use crate::clock::Clock;
 
@@ -30,8 +28,8 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) struct HeadlessParams {
     pub(crate) scene: SharedScene,
-    pub(crate) input_tx: UnboundedSender<InputEvent>,
-    pub(crate) trans_notify: Arc<Notify>,
+    pub(crate) input_tx: InputSender,
+    pub(crate) trans_notify: TransNotify,
     pub(crate) user_rx: Receiver<UserEvent>,
     pub(crate) start: Instant,
     /// `main.rs` が作る仮想クロック（`EngineCtx.clock` と同じインスタンスを共有する）。

@@ -6,9 +6,11 @@ use crossbeam_channel::unbounded;
 use noiria_core::assets::GameDir;
 use noiria_core::audio::AudioShared;
 use noiria_core::scene::Scene;
-use tokio::sync::Notify;
 
-use crate::bridge::{InputEvent, InputSync, PendingWaits, SharedScene, TickSync, WakeSink};
+use crate::bridge::{
+    InputEvent, InputSender, InputSync, PendingWaits, SharedScene, TickSync, TransNotify, WakeSink,
+    input_channel,
+};
 use crate::clock::Clock;
 
 use super::*;
@@ -91,7 +93,7 @@ ops.op_quit();
 "#;
     let (game_dir, config, _guard) = setup_game_dir(main_ts);
     let scene: SharedScene = Arc::new(Mutex::new(Scene::new(64, 64)));
-    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_channel();
     drop(input_tx); // 入力は使わない: チャンネルを即座に閉じておく
     let (user_tx, user_rx) = unbounded();
     let (audio_tx, audio_rx) = unbounded();
@@ -101,7 +103,7 @@ ops.op_quit();
         scene: scene.clone(),
         proxy: WakeSink::Channel(user_tx),
         input_rx,
-        trans_notify: Arc::new(Notify::new()),
+        trans_notify: TransNotify::new(),
         audio_tx,
         audio_shared: Arc::new(AudioShared::default()),
         game_dir,
@@ -152,7 +154,7 @@ ops.op_quit();
 "#;
     let (game_dir, config, _guard) = setup_game_dir(main_ts);
     let scene: SharedScene = Arc::new(Mutex::new(Scene::new(64, 64)));
-    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_channel();
     drop(input_tx);
     let (user_tx, _user_rx) = unbounded();
     let (audio_tx, audio_rx) = unbounded();
@@ -162,7 +164,7 @@ ops.op_quit();
         scene: scene.clone(),
         proxy: WakeSink::Channel(user_tx),
         input_rx,
-        trans_notify: Arc::new(Notify::new()),
+        trans_notify: TransNotify::new(),
         audio_tx,
         audio_shared: Arc::new(AudioShared::default()),
         game_dir,
@@ -209,7 +211,7 @@ ops.op_quit();
 "#;
     let (game_dir, config, _guard) = setup_game_dir(main_ts);
     let scene: SharedScene = Arc::new(Mutex::new(Scene::new(64, 64)));
-    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_channel();
     drop(input_tx);
     let (user_tx, _user_rx) = unbounded();
     let (audio_tx, audio_rx) = unbounded();
@@ -219,7 +221,7 @@ ops.op_quit();
         scene: scene.clone(),
         proxy: WakeSink::Channel(user_tx),
         input_rx,
-        trans_notify: Arc::new(Notify::new()),
+        trans_notify: TransNotify::new(),
         audio_tx,
         audio_shared: Arc::new(AudioShared::default()),
         game_dir,
@@ -257,7 +259,7 @@ ops.op_quit();
 
 /// drive の待機・起床の測定用: 実時間クロックで 1 本のスクリプトを別スレッドで走らせる。
 struct DriveRun {
-    input_tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
+    input_tx: InputSender,
     wakes: Arc<AtomicU64>,
     finished: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -268,7 +270,7 @@ impl DriveRun {
     fn start(main_ts: &str) -> Self {
         let (game_dir, config, dir) = setup_game_dir(main_ts);
         let scene: SharedScene = Arc::new(Mutex::new(Scene::new(64, 64)));
-        let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_channel();
         let (user_tx, _user_rx) = unbounded();
         let (audio_tx, audio_rx) = unbounded();
         drop(audio_rx);
@@ -276,7 +278,7 @@ impl DriveRun {
             scene,
             proxy: WakeSink::Channel(user_tx),
             input_rx,
-            trans_notify: Arc::new(Notify::new()),
+            trans_notify: TransNotify::new(),
             audio_tx,
             audio_shared: Arc::new(AudioShared::default()),
             game_dir,

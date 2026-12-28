@@ -8,13 +8,11 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use tokio::sync::mpsc::UnboundedReceiver;
-
-use crate::bridge::InputEvent;
+use crate::bridge::InputReceiver;
 
 /// 入力イベント受信口。同時に await するのは TS 側の単一ポンプのみという前提。
 #[derive(Clone)]
-pub(crate) struct InputRx(pub Rc<tokio::sync::Mutex<UnboundedReceiver<InputEvent>>>);
+pub(crate) struct InputRx(pub Rc<tokio::sync::Mutex<InputReceiver>>);
 
 /// ヘッドレスのロックステップ同期用: `op_input_next_event` が呼ばれる（＝TS 側の
 /// 入力ポンプが次のイベント待ちに入る）たびに 1 増える世代カウンタ。

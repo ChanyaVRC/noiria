@@ -559,32 +559,8 @@ fn worker_threads() -> usize {
     *N.get_or_init(|| {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .min(8)
+            .min(super::pool::MAX_PARALLELISM)
     })
-}
-
-/// `jobs` を先頭から順に取り出して `threads` 本（呼び出し元を含む）で処理する。スレッドを作れなくても
-/// 呼び出し元がすべて処理するので、結果は常に完結する。
-fn run_parallel<T: Send>(threads: usize, mut jobs: Vec<T>, work: impl Fn(T) + Sync) {
-    jobs.reverse();
-    let queue = Mutex::new(jobs);
-    let drain = || {
-        loop {
-            let job = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
-            match job {
-                Some(job) => work(job),
-                None => break,
-            }
-        }
-    };
-    std::thread::scope(|s| {
-        for _ in 1..threads {
-            if std::thread::Builder::new().spawn_scoped(s, drain).is_err() {
-                break;
-            }
-        }
-        drain();
-    });
 }
 
 /// コンポーネントごとの出力プレーンへ複数スレッドが書き込むための共有ハンドル。
@@ -932,13 +908,13 @@ fn decode_scan(
     };
     if threads > 1 {
         let rows_per_band = height.div_ceil(threads * 2).max(8);
-        let bands: Vec<(usize, &mut [[u8; 4]])> = dst_pixels
+        let bands: Vec<Mutex<&mut [[u8; 4]]>> = dst_pixels
             .chunks_mut(rows_per_band * width)
-            .enumerate()
-            .map(|(i, band)| (i * rows_per_band, band))
+            .map(Mutex::new)
             .collect();
-        run_parallel(threads, bands, |(first_row, band)| {
-            convert.rows(first_row, band)
+        super::pool::for_each(bands.len(), |i| {
+            let mut band = bands[i].lock().unwrap_or_else(|e| e.into_inner());
+            convert.rows(i * rows_per_band, &mut band);
         });
     } else {
         convert.rows(0, dst_pixels);
@@ -968,7 +944,8 @@ fn decode_segments_parallel(
     // 記録済みの最小失敗区間番号。これより小さい区間は他スレッドの先行失敗で打ち切らない
     // （逐次デコードが最初に報告するエラーと常に一致させるため）。
     let failed_seg = AtomicUsize::new(usize::MAX);
-    run_parallel(threads, jobs, |job| {
+    super::pool::for_each(jobs.len(), |i| {
+        let job = jobs[i].clone();
         if job.start >= failed_seg.load(Ordering::Relaxed) {
             return;
         }

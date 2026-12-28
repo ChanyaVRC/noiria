@@ -14,7 +14,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use crate::codec::video::VideoSource;
@@ -200,6 +200,24 @@ fn warn_on_case_mismatch(root: &Path, rel: &str, path: &Path) {
     }
 }
 
+/// `game.json` の画面寸法 (`width` / `height`) を検証する。
+pub fn validate_game_dims(width: u32, height: u32) -> Result<()> {
+    ensure!(
+        width > 0 && height > 0,
+        "game.json の画面サイズが不正です: {width}x{height}（幅・高さは 1 以上が必要です）"
+    );
+    crate::pixmap::checked_dims(width, height)
+        .map_err(|msg| anyhow::anyhow!("game.json の画面サイズが不正です: {msg}"))?;
+    Ok(())
+}
+
+fn parse_game_config(text: &str) -> Result<GameConfig> {
+    let config: GameConfig = serde_json::from_str(text).context("game.json のパースに失敗")?;
+    crate::savedata::validate_game_id(&config.id)?;
+    validate_game_dims(config.width, config.height)?;
+    Ok(config)
+}
+
 impl GameDir {
     /// `root` がディレクトリなら従来通り `Backend::Dir` として開く。ファイル（pak
     /// 想定）なら `Backend::Pak` として開く: 鍵は `pak::resolve_engine_key()`
@@ -218,9 +236,7 @@ impl GameDir {
                 .read("game.json")
                 .context("pak 内に game.json がありません")?;
             let text = String::from_utf8(text).context("game.json が UTF-8 ではありません")?;
-            let config: GameConfig =
-                serde_json::from_str(&text).context("game.json のパースに失敗")?;
-            crate::savedata::validate_game_id(&config.id)?;
+            let config = parse_game_config(&text)?;
             return Ok((
                 Self {
                     backend: Arc::new(Backend::Pak {
@@ -234,8 +250,7 @@ impl GameDir {
         let config_path = root.join("game.json");
         let text = fs::read_to_string(&config_path)
             .with_context(|| format!("game.json が読めません: {}", config_path.display()))?;
-        let config: GameConfig = serde_json::from_str(&text).context("game.json のパースに失敗")?;
-        crate::savedata::validate_game_id(&config.id)?;
+        let config = parse_game_config(&text)?;
         Ok((
             Self {
                 backend: Arc::new(Backend::Dir(root)),
@@ -791,6 +806,43 @@ mod tests {
             crate::pak::build(vec![("game.json".to_string(), bad_json.to_vec())], &key);
         fs::write(&pak_path, &pak_bytes).unwrap();
         assert!(GameDir::open(&pak_path).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_rejects_invalid_screen_dims_in_dir_and_pak() {
+        let root = std::env::temp_dir().join(format!(
+            "noiria_bad_dims_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let key = crate::pak::dev_key();
+
+        for bad_json in [
+            r#"{"title":"T","id":"valid-id","width":0,"height":720}"#,
+            r#"{"title":"T","id":"valid-id","width":1280,"height":0}"#,
+            r#"{"title":"T","id":"valid-id","width":65536,"height":65536}"#,
+            r#"{"title":"T","id":"valid-id","width":16384,"height":16384}"#,
+        ] {
+            fs::write(root.join("game.json"), bad_json).unwrap();
+            assert!(GameDir::open(&root).is_err(), "dir must reject {bad_json}");
+
+            let pak_path = root.join("bad.pak");
+            let (pak_bytes, _) = crate::pak::build(
+                vec![("game.json".to_string(), bad_json.as_bytes().to_vec())],
+                &key,
+            );
+            fs::write(&pak_path, &pak_bytes).unwrap();
+            assert!(
+                GameDir::open(&pak_path).is_err(),
+                "pak must reject {bad_json}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
