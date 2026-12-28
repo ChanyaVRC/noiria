@@ -4,14 +4,10 @@
 //! 1920x1080 へ 1 フレーム約 1〜2ms。画素の位置は中心合わせ（`(dx + 0.5) * sw / dw - 0.5`）。
 
 use std::cell::RefCell;
-use std::mem::DropGuard;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(target_arch = "x86_64")]
 use crate::x86::{load128, load256, store128, store256};
-
-const MAX_THREADS: usize = 16;
 
 type AxisTap = (u32, u32, u32);
 
@@ -314,219 +310,9 @@ fn scale_rows(
     });
 }
 
-#[derive(Clone, Copy)]
-struct Job {
-    src: *const u32,
-    src_len: usize,
-    sw: usize,
-    xs: *const (u32, u32, u32),
-    dw: usize,
-    ys: *const (u32, u32, u32),
-    dh: usize,
-    /// `dst` starts at row `band` (band 0 is owned exclusively by the caller thread).
-    dst_rest: *mut u32,
-    band: usize,
-    worker_bands: usize,
-}
-
-// SAFETY: pointers in `Job` are valid for the duration of a single dispatch while
-// the caller blocks on `wait_for_workers` until `remaining == 0`. Workers only read
-// shared immutable slices (`src`, `xs`, `ys`) and write strictly disjoint row
-// ranges within `dst_rest`.
-unsafe impl Send for Job {}
-// SAFETY: same disjointness and lifetime invariants as `Send` above.
-unsafe impl Sync for Job {}
-
-struct DispatchState {
-    epoch: u64,
-    job: Option<Job>,
-    remaining: usize,
-}
-
-struct Shared {
-    state: Mutex<DispatchState>,
-    work_ready: Condvar,
-    work_done: Condvar,
-    dead: AtomicBool,
-}
-
-impl Shared {
-    /// 実行中のジョブから自分の分を 1 つ減らし、最後の 1 人なら呼び出し側を起こす。
-    fn finish_one(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.remaining -= 1;
-        if st.remaining == 0 {
-            self.work_done.notify_one();
-        }
-    }
-
-    /// ワーカーが panic で抜けたときだけ作動するガード（正常終了では `DropGuard::dismiss` して
-    /// `finish_one` を直接呼ぶ）。プールを死亡扱いにするので、以後の拡縮は単一スレッドへ戻る。
-    fn finish_on_unwind<'a>(&'a self) -> DropGuard<&'a Self, impl FnOnce(&'a Self)> {
-        DropGuard::new(self, |shared| {
-            shared.dead.store(true, Ordering::Release);
-            shared.finish_one();
-        })
-    }
-
-    /// 全ワーカーの完了を待ち、ジョブを片付けるガード。呼び出し側の unwind でも待つ
-    /// （ワーカーが `dst` を書き終わるまで借用元を解放しないため）。
-    fn wait_for_workers<'a>(&'a self) -> DropGuard<&'a Self, impl FnOnce(&'a Self)> {
-        DropGuard::new(self, |shared| {
-            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            while st.remaining > 0 {
-                st = shared.work_done.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
-            st.job = None;
-        })
-    }
-}
-
-fn worker_loop(id: usize, mut last_epoch: u64, shared: Arc<Shared>) {
-    loop {
-        let job = {
-            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            while st.epoch == last_epoch {
-                st = shared
-                    .work_ready
-                    .wait(st)
-                    .unwrap_or_else(|e| e.into_inner());
-            }
-            last_epoch = st.epoch;
-            match st.job {
-                Some(j) if id < j.worker_bands => Some(j),
-                _ => None,
-            }
-        };
-        if let Some(job) = job {
-            // Drop guard instead of catch_unwind: zero fast-path overhead, decrements
-            // `remaining` for the in-flight dispatch, and marks the pool dead so future
-            // calls fall back to single-threaded scaling instead of waiting on a dead worker.
-            let finish = shared.finish_on_unwind();
-            let y_start = (id + 1) * job.band;
-            let y_end = ((id + 2) * job.band).min(job.dh);
-            let rows = y_end - y_start;
-            let rest_off = id * job.band * job.dw;
-            // SAFETY: caller holds `PoolCaller` lock and the `wait_for_workers` guard until all workers finish.
-            // `src_len >= sw * sh`, `xs.len() == dw`, `ys.len() == dh`, and each worker writes
-            // a disjoint slice `[id * band * dw .. (y_end - band) * dw)` within `dst_rest`.
-            let (src, xs, ys, dst) = unsafe {
-                (
-                    std::slice::from_raw_parts(job.src, job.src_len),
-                    std::slice::from_raw_parts(job.xs, job.dw),
-                    std::slice::from_raw_parts(job.ys, job.dh),
-                    std::slice::from_raw_parts_mut(job.dst_rest.add(rest_off), rows * job.dw),
-                )
-            };
-            scale_rows(src, job.sw, xs, &ys[y_start..y_end], dst, (job.dw, 0));
-            DropGuard::dismiss(finish);
-            shared.finish_one();
-        }
-    }
-}
-
-struct PoolCaller {
-    axis: AxisCache,
-    spawned: usize,
-    shared: Arc<Shared>,
-}
-
-impl PoolCaller {
-    fn new() -> Self {
-        Self {
-            axis: AxisCache::default(),
-            spawned: 0,
-            shared: Arc::new(Shared {
-                state: Mutex::new(DispatchState {
-                    epoch: 0,
-                    job: None,
-                    remaining: 0,
-                }),
-                work_ready: Condvar::new(),
-                work_done: Condvar::new(),
-                dead: AtomicBool::new(false),
-            }),
-        }
-    }
-
-    fn ensure_workers(&mut self, needed: usize) {
-        if self.spawned >= needed {
-            return;
-        }
-        let current_epoch = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .epoch;
-        while self.spawned < needed {
-            let id = self.spawned;
-            let shared = Arc::clone(&self.shared);
-            let res = std::thread::Builder::new()
-                .name(format!("noiria-scale-{id}"))
-                .spawn(move || worker_loop(id, current_epoch, shared));
-            if res.is_ok() {
-                self.spawned += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn scale(
-        &mut self,
-        src: &[u32],
-        (sw, sh): (usize, usize),
-        dst: &mut [u32],
-        (dw, dh): (usize, usize),
-        threads: usize,
-    ) {
-        let wanted_threads = if self.shared.dead.load(Ordering::Acquire) {
-            1
-        } else {
-            threads.clamp(1, MAX_THREADS).min(dh)
-        };
-        if wanted_threads > 1 {
-            self.ensure_workers(wanted_threads - 1);
-        }
-        let usable_threads = wanted_threads.min(self.spawned + 1);
-        let (xs, ys) = self.axis.get(sw, sh, dw, dh);
-        let band = dh.div_ceil(usable_threads);
-        let num_bands = dh.div_ceil(band);
-        let active_workers = num_bands - 1;
-        if active_workers == 0 {
-            scale_rows(src, sw, xs, ys, &mut dst[..dw * dh], (dw, 0));
-            return;
-        }
-        // Split band 0 from the remaining bands so caller and workers have disjoint provenance.
-        let (first_band, rest) = dst[..dw * dh].split_at_mut(band * dw);
-        let job = Job {
-            src: src.as_ptr(),
-            src_len: sw * sh,
-            sw,
-            xs: xs.as_ptr(),
-            dw,
-            ys: ys.as_ptr(),
-            dh,
-            dst_rest: rest.as_mut_ptr(),
-            band,
-            worker_bands: active_workers,
-        };
-        {
-            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.job = Some(job);
-            st.remaining = active_workers;
-            st.epoch = st.epoch.wrapping_add(1);
-        }
-        self.shared.work_ready.notify_all();
-        let _wait = self.shared.wait_for_workers();
-        scale_rows(src, sw, xs, &ys[..band], first_band, (dw, 0));
-    }
-}
-
-fn pool() -> &'static Mutex<PoolCaller> {
-    static POOL: OnceLock<Mutex<PoolCaller>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(PoolCaller::new()))
+fn axis_cache() -> &'static Mutex<AxisCache> {
+    static CACHE: OnceLock<Mutex<AxisCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AxisCache::default()))
 }
 
 /// `src`（`sw`x`sh`）を `dst`（`dw`x`dh`）へ双一次補間で拡縮する。`threads` > 1 なら行を分けて並列に回す。
@@ -546,8 +332,26 @@ pub fn scale_bilinear(
         dst[..dw * dh].copy_from_slice(&src[..sw * sh]);
         return;
     }
-    let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
-    guard.scale(src, (sw, sh), dst, (dw, dh), threads);
+    let mut axis = axis_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let (xs, ys) = axis.get(sw, sh, dw, dh);
+    let bands = threads
+        .clamp(1, crate::codec::pool::MAX_PARALLELISM)
+        .min(dh);
+    if bands <= 1 {
+        scale_rows(src, sw, xs, ys, &mut dst[..dw * dh], (dw, 0));
+        return;
+    }
+    let band = dh.div_ceil(bands);
+    let chunks: Vec<Mutex<&mut [u32]>> = dst[..dw * dh]
+        .chunks_mut(band * dw)
+        .map(Mutex::new)
+        .collect();
+    crate::codec::pool::for_each(chunks.len(), |i| {
+        let y_start = i * band;
+        let y_end = (y_start + band).min(dh);
+        let mut dst_band = chunks[i].lock().unwrap_or_else(|e| e.into_inner());
+        scale_rows(src, sw, xs, &ys[y_start..y_end], &mut dst_band, (dw, 0));
+    });
 }
 
 /// 入力の `[lo, hi)` のどれかを標本に使う出力位置の範囲（標本位置は出力位置について単調）。
@@ -586,8 +390,8 @@ pub fn scale_bilinear_dirty(
         }
         return Some((x, y, x_end - x, y_end - y));
     }
-    let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
-    let (xs, ys) = guard.axis.get(sw, sh, dw, dh);
+    let mut axis = axis_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let (xs, ys) = axis.get(sw, sh, dw, dh);
     let cols = dependent_range(xs, x, x_end);
     let rows = dependent_range(ys, y, y_end);
     if cols.is_empty() || rows.is_empty() {
@@ -819,21 +623,17 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        assert!(pool().lock().unwrap().spawned < MAX_THREADS);
     }
 
     #[test]
     fn dead_worker_marks_pool_and_falls_back_to_single_threaded_without_deadlock() {
-        let mut caller = PoolCaller::new();
-        caller.spawned = 3; // pretend 3 workers were spawned (none actually running)
-        caller.shared.state.lock().unwrap().remaining = 1;
-        let shared = Arc::clone(&caller.shared);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _finish = shared.finish_on_unwind();
-            panic!("simulated worker panic");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::codec::pool::for_each(4, |i| {
+                if i == 1 {
+                    panic!("simulated worker panic");
+                }
+            });
         }));
-        assert!(caller.shared.dead.load(Ordering::Acquire));
-        assert_eq!(caller.shared.state.lock().unwrap().remaining, 0);
 
         let (sw, sh, dw, dh) = (8usize, 6usize, 12usize, 10usize);
         let src: Vec<u32> = (0..sw * sh)
@@ -843,7 +643,7 @@ mod tests {
         scale_bilinear(&src, sw, sh, &mut want, dw, dh, 1);
 
         let mut got = vec![0u32; dw * dh];
-        caller.scale(&src, (sw, sh), &mut got, (dw, dh), 4);
+        scale_bilinear(&src, sw, sh, &mut got, dw, dh, 4);
         assert_eq!(got, want);
     }
 

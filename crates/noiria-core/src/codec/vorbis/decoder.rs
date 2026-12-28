@@ -234,9 +234,9 @@ impl VorbisStreamDecoder {
 
                 // 4.3.3: nonzero vector propagate
                 for &(mag, ang) in &mapping.coupling {
-                    if sc.no_residue[mag as usize] || sc.no_residue[ang as usize] {
-                        sc.no_residue[mag as usize] = true;
-                        sc.no_residue[ang as usize] = true;
+                    if !sc.no_residue[mag as usize] || !sc.no_residue[ang as usize] {
+                        sc.no_residue[mag as usize] = false;
+                        sc.no_residue[ang as usize] = false;
                     }
                 }
 
@@ -764,5 +764,154 @@ mod tests {
     #[test]
     fn setup_with_out_of_range_residue_book_is_rejected() {
         assert_rejected_at_setup(setup_header(1, 0, 200), "residue book");
+    }
+
+    fn stereo_coupled_headers(negative_residue: bool) -> (Vec<u8>, Vec<u8>) {
+        let mut id = LsbBits::default();
+        id.push(1, 8);
+        for &c in b"vorbis" {
+            id.push(c as u64, 8);
+        }
+        id.push(0, 32)
+            .push(2, 8) // stereo
+            .push(44100, 32)
+            .push(0, 32)
+            .push(0, 32)
+            .push(0, 32)
+            .push(8, 4) // blocksize_0 = 256
+            .push(8, 4) // blocksize_1 = 256
+            .push(1, 1);
+
+        let mut setup = LsbBits::default();
+        setup.push(5, 8);
+        for &c in b"vorbis" {
+            setup.push(c as u64, 8);
+        }
+        setup.push(1, 8); // codebook_count - 1 = 1 (2 codebooks)
+        // codebook 0: floor / classbook (2 entries, len=1, lookup=0)
+        setup
+            .push(0x56_4342, 24)
+            .push(1, 16)
+            .push(2, 24)
+            .push(0, 1)
+            .push(0, 1)
+            .push(0, 5)
+            .push(0, 5)
+            .push(0, 4);
+        // codebook 1: residue VQ (2 entries, dim=1, lookup_type=1, value = +1.0 or -1.0)
+        let sign: u64 = if negative_residue { 1u64 << 31 } else { 0 };
+        let val_packed: u64 = sign | (788u64 << 21) | 1;
+        setup
+            .push(0x56_4342, 24)
+            .push(1, 16)
+            .push(2, 24)
+            .push(0, 1)
+            .push(0, 1)
+            .push(0, 5)
+            .push(0, 5)
+            .push(1, 4) // lookup_type 1
+            .push(val_packed, 32) // min_value = +/-1.0
+            .push(0, 32) // delta_value = 0.0
+            .push(0, 4) // value_bits - 1 = 0 (1 bit)
+            .push(0, 1) // sequence_p = false
+            .push(0, 2); // lookup1_values(2, 1) = 2 multiplicands of 1 bit each
+        setup.push(0, 6).push(0, 16); // time domain placeholder
+        // floor 0 (type 1)
+        setup
+            .push(0, 6)
+            .push(1, 16)
+            .push(1, 5) // partitions
+            .push(0, 4) // class 0
+            .push(0, 3) // dimensions - 1
+            .push(0, 2) // subclasses
+            .push(1, 8) // subclass book 0 (+1)
+            .push(0, 2) // multiplier - 1
+            .push(4, 4) // rangebits
+            .push(5, 4); // x_list[2]
+        // residue 0 (type 1, book 1)
+        setup
+            .push(0, 6)
+            .push(1, 16)
+            .push(0, 24)
+            .push(128, 24)
+            .push(1, 24) // partition_size - 1 = 1 (size 2)
+            .push(0, 6) // classifications - 1
+            .push(0, 8) // classbook = 0
+            .push(1, 3)
+            .push(0, 1) // cascade: pass 0 only
+            .push(1, 8); // residue book = 1
+        // mapping 0: 1 submap, polar coupling (mag=0, ang=1)
+        setup
+            .push(0, 6)
+            .push(0, 16)
+            .push(0, 1) // submaps flag = 0 (1 submap)
+            .push(1, 1) // polar flag = 1
+            .push(0, 8) // coupling_steps - 1 = 0 (1 pair)
+            .push(0, 1) // mag = 0
+            .push(1, 1) // ang = 1
+            .push(0, 2) // reserved
+            .push(0, 8)
+            .push(0, 8)
+            .push(0, 8);
+        // mode 0
+        setup
+            .push(0, 6)
+            .push(0, 1)
+            .push(0, 16)
+            .push(0, 16)
+            .push(0, 8)
+            .push(1, 1);
+
+        (id.finish(), setup.finish())
+    }
+
+    fn stereo_one_silent_packet(ch0_active: bool, ch1_active: bool) -> Vec<u8> {
+        let mut p = LsbBits::default();
+        p.push(0, 1); // audio packet (mode 0 needs 0 bits)
+        for active in [ch0_active, ch1_active] {
+            if active {
+                p.push(1, 1) // floor nonzero
+                    .push(15, 4) // y[0]
+                    .push(15, 4) // y[1]
+                    .push(0, 1); // partition 0 book 0 entry 0
+            } else {
+                p.push(0, 1); // floor zero (silent channel)
+            }
+        }
+        // Residue bits: all 0s decode entry 0 (+/-1.0 from codebook 1) across 2 channels * 128 bins.
+        for _ in 0..64 {
+            p.push(0, 8);
+        }
+        p.finish()
+    }
+
+    #[test]
+    fn coupled_stereo_preserves_active_channel_when_partner_is_silent() {
+        for (ch0_active, ch1_active, neg) in [(true, false, false), (false, true, true)] {
+            let (id, setup) = stereo_coupled_headers(neg);
+            let mut dec = VorbisStreamDecoder::new(&id, &setup).unwrap();
+            let pkt = stereo_one_silent_packet(ch0_active, ch1_active);
+            assert!(dec.decode_packet(&pkt).unwrap().is_empty());
+            let samples = dec.decode_packet(&pkt).unwrap();
+            assert_eq!(samples.len(), 256); // 128 frames * 2 ch
+
+            let max_ch0 = samples
+                .iter()
+                .step_by(2)
+                .fold(0.0f32, |a, &b| a.max(b.abs()));
+            let max_ch1 = samples
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .fold(0.0f32, |a, &b| a.max(b.abs()));
+
+            if ch0_active {
+                assert!(max_ch0 > 1e-4, "active ch0 was silenced: {max_ch0}");
+                assert_eq!(max_ch1, 0.0, "silent ch1 should stay zero: {max_ch1}");
+            } else {
+                assert_eq!(max_ch0, 0.0, "silent ch0 should stay zero: {max_ch0}");
+                assert!(max_ch1 > 1e-4, "active ch1 was silenced: {max_ch1}");
+            }
+        }
     }
 }

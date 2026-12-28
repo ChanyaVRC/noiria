@@ -1,7 +1,7 @@
 //! ゲームディレクトリを暗号化 pak（既定 NPK2）にまとめる（`noiria-pack` CLI の実体）。
 //! `noiria-export`（バイナリパッチ付き配布ビルド生成）からも同じロジックを使う。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -589,18 +589,14 @@ fn pack_with_encoders(
         }
     }
 
-    let (pak_bytes, mut report, dedup_count, dedup_bytes_saved) = if has_exact_duplicates(&entries)
-    {
-        build_dedup_pak(entries, &mut flac_blobs, key, opts.compression.format)
-    } else {
-        let (pak_bytes, report) =
-            pak::build_with_special_codec(entries, key, opts.compression.format, |path, _| {
-                flac_blobs
-                    .remove(path)
-                    .map(|blob| (pak::CODEC_WAV_FLAC, blob))
-            });
-        (pak_bytes, report, 0, 0)
-    };
+    let (pak_bytes, mut report) =
+        pak::build_with_special_codec(entries, key, opts.compression.format, |path, _| {
+            flac_blobs
+                .remove(path)
+                .map(|blob| (pak::CODEC_WAV_FLAC, blob))
+        });
+    let dedup_count = report.dedup_count;
+    let dedup_bytes_saved = report.dedup_bytes_saved;
     report.webp_converted_count = webp_converted_count;
     report.webp_bytes_saved = webp_bytes_saved;
     // build はファイルを差し替えた後のバイト列しか見ないので、元サイズはディスク上の合計に戻す。
@@ -614,198 +610,6 @@ fn pack_with_encoders(
         dedup_count,
         dedup_bytes_saved,
     })
-}
-
-fn has_exact_duplicates(entries: &[(String, Vec<u8>)]) -> bool {
-    let mut seen: HashMap<&[u8], ()> = HashMap::with_capacity(entries.len());
-    for (_, bytes) in entries {
-        if seen.insert(bytes.as_slice(), ()).is_some() {
-            return true;
-        }
-    }
-    false
-}
-
-/// NPK1/NPK2 仕様の範囲内で完全同一データ（同じ codec・格納バイト列・元長・CRC32）のエントリを
-/// インデックス共有するビルダー。同一平文に対して同じ `(offset, stored_len, entry_id)` を参照する
-/// ため、既存の `noiria_core::pak::Pak`（`read` / `entry_reader`）と完全互換で、
-/// 異なる平文間での nonce 再利用も起きない。
-fn build_dedup_pak(
-    entries: Vec<(String, Vec<u8>)>,
-    flac_blobs: &mut BTreeMap<String, Vec<u8>>,
-    key: &[u8; 32],
-    format: PakFormat,
-) -> (Vec<u8>, PackReport, usize, u64) {
-    const HEADER_LEN: usize = 48;
-    const INDEX_ENTRY_ID: u64 = u64::MAX;
-
-    let (magic, version): (&[u8; 4], u16) = match format {
-        PakFormat::Npk1 => (b"NPK1", 1),
-        PakFormat::Npk2 => (b"NPK2", 2),
-    };
-    let apply_keystream = |entry_id: u64, data: &mut [u8]| {
-        let mut nonce = [0u8; 12];
-        nonce[0..4].copy_from_slice(magic);
-        nonce[4..12].copy_from_slice(&entry_id.to_le_bytes());
-        match format {
-            PakFormat::Npk1 => noiria_core::crypto::apply_keystream(key, &nonce, 0, data),
-            PakFormat::Npk2 => noiria_core::crypto::aes::apply_keystream(key, &nonce, 0, data),
-        }
-    };
-
-    let mut out = vec![0u8; HEADER_LEN];
-    struct EntryMeta {
-        path: String,
-        offset: u64,
-        stored_len: u64,
-        plain_len: u64,
-        codec: u8,
-        crc32: u32,
-        entry_id: u64,
-    }
-    #[derive(Hash, PartialEq, Eq)]
-    struct DedupKey {
-        codec: u8,
-        plain_len: u64,
-        crc32: u32,
-        stored_bytes: Vec<u8>,
-    }
-    struct StoredSpan {
-        offset: u64,
-        stored_len: u64,
-        entry_id: u64,
-    }
-    let mut index_entries: Vec<EntryMeta> = Vec::with_capacity(entries.len());
-    let mut dedup_map: HashMap<DedupKey, StoredSpan> = HashMap::new();
-    let mut codec_stored_count = 0usize;
-    let mut codec_deflate_count = 0usize;
-    let mut codec_wav_flac_count = 0usize;
-    let mut flac_bytes_saved = 0u64;
-    let mut total_plain_len = 0u64;
-    let mut dedup_count = 0usize;
-    let mut dedup_bytes_saved = 0u64;
-
-    for (raw_id, (path, plain)) in entries.into_iter().enumerate() {
-        let entry_id = raw_id as u64;
-        let plain_len = plain.len() as u64;
-        total_plain_len += plain_len;
-        let crc = noiria_core::crc32::crc32(&plain);
-        let (codec, stored_bytes) = if let Some(blob) = flac_blobs.remove(&path) {
-            (pak::CODEC_WAV_FLAC, blob)
-        } else if pak::is_precompressed_ext(&path) {
-            (pak::CODEC_STORED, plain)
-        } else {
-            let compressed = noiria_core::codec::deflate::deflate_compress(&plain);
-            if compressed.len() < plain.len() {
-                (pak::CODEC_DEFLATE, compressed)
-            } else {
-                (pak::CODEC_STORED, plain)
-            }
-        };
-        match codec {
-            pak::CODEC_STORED => codec_stored_count += 1,
-            pak::CODEC_DEFLATE => codec_deflate_count += 1,
-            pak::CODEC_WAV_FLAC => {
-                codec_wav_flac_count += 1;
-                flac_bytes_saved += plain_len.saturating_sub(stored_bytes.len() as u64);
-            }
-            _ => unreachable!(),
-        }
-
-        let dedup_key = DedupKey {
-            codec,
-            plain_len,
-            crc32: crc,
-            stored_bytes,
-        };
-        if let Some(span) = dedup_map.get(&dedup_key) {
-            dedup_count += 1;
-            dedup_bytes_saved += span.stored_len;
-            index_entries.push(EntryMeta {
-                path,
-                offset: span.offset,
-                stored_len: span.stored_len,
-                plain_len,
-                codec,
-                crc32: crc,
-                entry_id: span.entry_id,
-            });
-        } else {
-            let mut cipher = dedup_key.stored_bytes.clone();
-            apply_keystream(entry_id, &mut cipher);
-            let offset = out.len() as u64;
-            let stored_len = cipher.len() as u64;
-            out.extend_from_slice(&cipher);
-            dedup_map.insert(
-                dedup_key,
-                StoredSpan {
-                    offset,
-                    stored_len,
-                    entry_id,
-                },
-            );
-            index_entries.push(EntryMeta {
-                path,
-                offset,
-                stored_len,
-                plain_len,
-                codec,
-                crc32: crc,
-                entry_id,
-            });
-        }
-    }
-
-    let mut index_plain = Vec::new();
-    index_plain.extend_from_slice(&(index_entries.len() as u32).to_le_bytes());
-    for e in &index_entries {
-        let pb = e.path.as_bytes();
-        index_plain.extend_from_slice(&(pb.len() as u16).to_le_bytes());
-        index_plain.extend_from_slice(pb);
-        index_plain.extend_from_slice(&e.offset.to_le_bytes());
-        index_plain.extend_from_slice(&e.stored_len.to_le_bytes());
-        index_plain.extend_from_slice(&e.plain_len.to_le_bytes());
-        index_plain.push(e.codec);
-        index_plain.extend_from_slice(&e.crc32.to_le_bytes());
-        index_plain.extend_from_slice(&e.entry_id.to_le_bytes());
-    }
-    let index_plain_len = index_plain.len() as u64;
-    let index_crc32 = noiria_core::crc32::crc32(&index_plain);
-    let mut index_cipher = noiria_core::codec::deflate::deflate_compress(&index_plain);
-    apply_keystream(INDEX_ENTRY_ID, &mut index_cipher);
-    let index_ofs = out.len() as u64;
-    let index_len = index_cipher.len() as u64;
-    out.extend_from_slice(&index_cipher);
-
-    let mut key_check = [0u8; 8];
-    match format {
-        PakFormat::Npk1 => noiria_core::crypto::apply_keystream(key, &[0u8; 12], 0, &mut key_check),
-        PakFormat::Npk2 => {
-            noiria_core::crypto::aes::apply_keystream(key, &[0u8; 12], 0, &mut key_check)
-        }
-    }
-    let mut hdr = [0u8; HEADER_LEN];
-    hdr[0..4].copy_from_slice(magic);
-    hdr[4..6].copy_from_slice(&version.to_le_bytes());
-    hdr[8..16].copy_from_slice(&key_check);
-    hdr[16..24].copy_from_slice(&index_ofs.to_le_bytes());
-    hdr[24..32].copy_from_slice(&index_len.to_le_bytes());
-    hdr[32..40].copy_from_slice(&index_plain_len.to_le_bytes());
-    hdr[40..44].copy_from_slice(&index_crc32.to_le_bytes());
-    out[..HEADER_LEN].copy_from_slice(&hdr);
-
-    let report = PackReport {
-        entry_count: index_entries.len(),
-        codec_stored_count,
-        codec_deflate_count,
-        total_plain_len,
-        total_pak_len: out.len() as u64,
-        webp_converted_count: 0,
-        webp_bytes_saved: 0,
-        flac_converted_count: codec_wav_flac_count,
-        flac_bytes_saved,
-    };
-    (out, report, dedup_count, dedup_bytes_saved)
 }
 
 /// 1 エントリの変換結果。

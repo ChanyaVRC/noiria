@@ -131,6 +131,8 @@ pub fn validate_game(game_dir: &Path) -> Result<GameCheck> {
     if config.id.trim().is_empty() {
         bail!("game.json の id が空です");
     }
+    noiria_core::savedata::validate_game_id(&config.id)?;
+    noiria_core::assets::validate_game_dims(config.width, config.height)?;
 
     let mut mp4_warnings = Vec::new();
     find_mp4(game_dir, game_dir, &mut mp4_warnings)?;
@@ -590,5 +592,41 @@ mod tests {
         two.extend_from_slice(&magic);
         two.extend_from_slice(&[0u8; 32]);
         assert!(patch_key_slot(&mut two, &key).is_err());
+    }
+
+    #[test]
+    fn validate_game_rejects_invalid_id_and_dimensions() {
+        let root = std::env::temp_dir().join(format!(
+            "noiria_export_validate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        for bad_json in [
+            r#"{"title":"T","id":"../bad"}"#,
+            r#"{"title":"T","id":"bad id"}"#,
+            r#"{"title":"T","id":"valid-id","width":0,"height":720}"#,
+            r#"{"title":"T","id":"valid-id","width":1280,"height":0}"#,
+            r#"{"title":"T","id":"valid-id","width":65536,"height":65536}"#,
+        ] {
+            fs::write(root.join("game.json"), bad_json).unwrap();
+            assert!(
+                validate_game(&root).is_err(),
+                "validate_game must reject {bad_json}"
+            );
+        }
+
+        fs::write(
+            root.join("game.json"),
+            r#"{"title":"T","id":"valid-id","width":1280,"height":720}"#,
+        )
+        .unwrap();
+        assert!(validate_game(&root).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

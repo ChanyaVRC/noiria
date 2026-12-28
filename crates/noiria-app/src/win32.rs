@@ -27,8 +27,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use noiria_core::compose::ComposeBufs;
 use noiria_core::pixmap::{Pixmap, Rect};
-use tokio::sync::Notify;
-use tokio::sync::mpsc::UnboundedSender;
 
 use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -65,7 +63,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::HSTRING;
 
-use crate::bridge::{InputEvent, SharedScene, UserEvent, frame_wait, lock_scene, needs_redraw};
+use crate::bridge::{
+    InputEvent, InputSender, SharedScene, TransNotify, UserEvent, frame_wait, lock_scene,
+    needs_redraw,
+};
 use crate::icon::AppIcon;
 use crate::input::{self, CloseGate, KeyTracker};
 use crate::viewport::{self, ScaleCache, Viewport};
@@ -85,8 +86,8 @@ pub(crate) struct WindowedParams {
     pub(crate) game_w: u32,
     pub(crate) game_h: u32,
     pub(crate) scene: SharedScene,
-    pub(crate) input_tx: UnboundedSender<InputEvent>,
-    pub(crate) trans_notify: Arc<Notify>,
+    pub(crate) input_tx: InputSender,
+    pub(crate) trans_notify: TransNotify,
     pub(crate) start: Instant,
     pub(crate) user_rx: crossbeam_channel::Receiver<UserEvent>,
     /// ウィンドウ生成後に hwnd (isize 化) を格納する。`WakeSink::Win32` が
@@ -113,7 +114,7 @@ struct SavedWindow {
 /// ただし `SetWindowPos` 等は WM_SIZE などを同期的に wndproc へ送り返す（リエントラント）。
 /// RefCell を借りたまま Win32 を呼ぶと二重借用 panic になるので、借用は短く保つこと。
 struct WindowShared {
-    input_tx: UnboundedSender<InputEvent>,
+    input_tx: InputSender,
     game_w: u32,
     game_h: u32,
     client_size: Cell<(u32, u32)>,
@@ -1105,7 +1106,7 @@ unsafe extern "system" {
 /// 中の `WM_TIMER`（`wndproc`）の両方から回すので、`WindowShared` に置く。
 struct FrameLoop {
     scene: SharedScene,
-    trans_notify: Arc<Notify>,
+    trans_notify: TransNotify,
     user_rx: crossbeam_channel::Receiver<UserEvent>,
     start: Instant,
     bufs: ComposeBufs,
@@ -1377,10 +1378,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, WINDOW_STYLE};
+    use crate::bridge::{InputReceiver, UserEvent, input_channel};
 
-    use crate::bridge::UserEvent;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, WINDOW_STYLE};
 
     /// OS のモーダルループ（タイトルバーのドラッグなど）を模すテスト専用メッセージ。wparam = 継続ミリ秒。
     pub(super) const WM_TEST_MODAL_PUMP: u32 = WM_APP + 1;
@@ -1440,7 +1440,7 @@ mod tests {
         }
     }
 
-    fn recv_within(rx: &mut UnboundedReceiver<InputEvent>, timeout: Duration) -> InputEvent {
+    fn recv_within(rx: &mut InputReceiver, timeout: Duration) -> InputEvent {
         let deadline = Instant::now() + timeout;
         loop {
             if let Ok(ev) = rx.try_recv() {
@@ -1457,7 +1457,7 @@ mod tests {
     struct Harness {
         handle: thread::JoinHandle<Result<()>>,
         hwnd: HWND,
-        input_rx: UnboundedReceiver<InputEvent>,
+        input_rx: InputReceiver,
         user_tx: crossbeam_channel::Sender<UserEvent>,
         scene: SharedScene,
         wake_posted: Arc<AtomicBool>,
@@ -1468,8 +1468,8 @@ mod tests {
         let scene = Arc::new(Mutex::new(noiria_core::scene::Scene::new(GAME_W, GAME_H)));
         let scene_for_test = scene.clone();
         let wake_posted = Arc::new(AtomicBool::new(false));
-        let (input_tx, input_rx) = unbounded_channel();
-        let trans_notify = Arc::new(Notify::new());
+        let (input_tx, input_rx) = input_channel();
+        let trans_notify = TransNotify::new();
         let (user_tx, user_rx) = crossbeam_channel::unbounded();
         let hwnd_slot = Arc::new(AtomicIsize::new(0));
         let params = WindowedParams {

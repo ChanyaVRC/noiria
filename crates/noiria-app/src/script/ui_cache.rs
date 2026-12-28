@@ -513,8 +513,15 @@ impl Prefetcher {
             }
             out
         };
-        if !accepted.is_empty() {
-            self.submit(Job::Images { paths: accepted });
+        if !accepted.is_empty()
+            && !self.submit(Job::Images {
+                paths: accepted.clone(),
+            })
+        {
+            let mut guard = self.cache.lock_unpoisoned();
+            for p in &accepted {
+                guard.queued.remove(p.as_str());
+            }
         }
     }
 
@@ -523,7 +530,7 @@ impl Prefetcher {
         self.submit(Job::Thumbs { w, h });
     }
 
-    fn submit(&self, job: Job) {
+    fn submit(&self, job: Job) -> bool {
         let mut guard = self.worker.lock_unpoisoned();
         if guard.is_none() {
             let (tx, rx) = channel::<Job>();
@@ -543,14 +550,12 @@ impl Prefetcher {
                         }));
                     }
                 });
-            let Ok(handle) = spawned else { return };
+            let Ok(handle) = spawned else { return false };
             #[cfg(test)]
             self.spawned.fetch_add(1, Ordering::SeqCst);
             *guard = Some(Worker { tx, handle });
         }
-        if let Some(w) = guard.as_ref() {
-            let _ = w.tx.send(job);
-        }
+        guard.as_ref().is_some_and(|w| w.tx.send(job).is_ok())
     }
 }
 
@@ -578,7 +583,7 @@ fn run_job(
 ) {
     match job {
         Job::Images { paths } => {
-            let mut budget = IMAGE_CACHE_MAX_BYTES / 2;
+            let mut budget = cache.lock_unpoisoned().images.cap_bytes / 2;
             for p in paths {
                 cache.lock_unpoisoned().queued.remove(p.as_str());
                 if stop.load(Ordering::Relaxed) || budget == 0 {
@@ -1080,6 +1085,54 @@ mod tests {
             "drop 後も先読みが続いている"
         );
         assert!(cache.lock_unpoisoned().decoding.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `UiCaches::with_budget` で縮小された `images.cap_bytes` に従って先読み予算も縮小される。
+    #[test]
+    fn prefetch_images_respects_reduced_cache_budget() {
+        let (game_dir, dir) = prefetch_game("prefetch-images-budget", 8);
+        // 8x8 RGBA = 256B/枚。images.cap_bytes = 1024B（4 枚分）なので先読み予算はその半分の 512B（2 枚）。
+        let total_budget = 1024 * DEFAULT_CACHE_BUDGET / IMAGE_CACHE_MAX_BYTES;
+        let caches = UiCaches::with_budget(total_budget);
+        assert_eq!(caches.images.cap_bytes, 1024);
+        let cache = Arc::new(Mutex::new(caches));
+        let pf = Prefetcher::new(
+            cache.clone(),
+            game_dir,
+            "noiria-prefetch-images-budget".into(),
+        );
+        pf.images(img_paths(8));
+        assert!(wait_until(std::time::Duration::from_secs(10), || {
+            cache.lock_unpoisoned().queued.is_empty()
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(images_cached(&cache), 2);
+        drop(pf);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ワーカー送信に失敗したとき、`images()` が `queued` に積んだパスを必ず解放する。
+    #[test]
+    fn prefetch_images_releases_queued_paths_when_submit_fails() {
+        let (game_dir, dir) = prefetch_game("prefetch-images-submit-fail", 2);
+        let cache = Arc::new(Mutex::new(UiCaches::new()));
+        let pf = Prefetcher::new(
+            cache.clone(),
+            game_dir,
+            "noiria-prefetch-images-submit-fail".into(),
+        );
+        let (tx, rx) = channel::<Job>();
+        drop(rx);
+        let handle = std::thread::spawn(|| {});
+        *pf.worker.lock_unpoisoned() = Some(Worker { tx, handle });
+
+        pf.images(img_paths(2));
+        assert!(
+            cache.lock_unpoisoned().queued.is_empty(),
+            "submit 失敗時は queued から解放されるはず"
+        );
+        drop(pf);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

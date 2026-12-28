@@ -47,9 +47,8 @@ use anyhow::Context;
 use noiria_core::assets::GameDir;
 use noiria_core::audio::{self, AudioCmd, AudioShared};
 use noiria_core::scene::Scene;
-use tokio::sync::Notify;
 
-use bridge::WakeSink;
+use bridge::{InputReceiver, TransNotify, WakeSink};
 use clock::Clock;
 #[cfg(windows)]
 use win32::WindowedParams;
@@ -341,8 +340,8 @@ fn run() -> anyhow::Result<()> {
 
     let scene = Arc::new(Mutex::new(Scene::new(config.width, config.height)));
     let start = Instant::now();
-    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
-    let trans_notify = Arc::new(Notify::new());
+    let (input_tx, input_rx) = bridge::input_channel();
+    let trans_notify = TransNotify::new();
     let (audio_tx, audio_rx) = crossbeam_channel::unbounded();
     let audio_shared = Arc::new(AudioShared::default());
 
@@ -354,7 +353,7 @@ fn run() -> anyhow::Result<()> {
     }
 
     let make_ctx = |proxy: WakeSink,
-                    input_rx: tokio::sync::mpsc::UnboundedReceiver<bridge::InputEvent>,
+                    input_rx: InputReceiver,
                     audio_tx: crossbeam_channel::Sender<AudioCmd>,
                     audio_shared: Arc<AudioShared>,
                     game_dir: GameDir,

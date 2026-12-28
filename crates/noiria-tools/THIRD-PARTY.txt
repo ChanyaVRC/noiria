@@ -33,7 +33,6 @@ MIT OR Apache-2.0 （どちらか選択可。本配布物は MIT の下で利用
   libc 0.2.186                 (Linux のみ)
   log 0.4.33
   memchr 2.8.3                 (Unlicense OR MIT。本配布物は MIT の下で利用)
-  pin-project-lite 0.2.17
   proc-macro2 1.0.106
   quick-error 2.0.1            (image-webp の依存)
   quote 1.0.46
@@ -60,8 +59,6 @@ MIT OR Apache-2.0 （どちらか選択可。本配布物は MIT の下で利用
   windows-threading 0.2.1      (Windows のみ)
 
 MIT のみ:
-  tokio 1.52.3
-  tokio-macros 2.7.0
   zmij 1.0.21
 
 MPL-2.0（Mozilla Public License 2.0）:

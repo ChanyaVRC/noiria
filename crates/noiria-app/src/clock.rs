@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "engine-v8")]
 use tokio::sync::watch;
 
 #[derive(Clone)]
@@ -42,6 +43,7 @@ pub(crate) enum Clock {
     Virtual {
         base: Instant,
         nanos: Arc<AtomicU64>,
+        #[cfg(feature = "engine-v8")]
         tx: Arc<watch::Sender<u64>>,
     },
 }
@@ -49,10 +51,12 @@ pub(crate) enum Clock {
 impl Clock {
     /// `base` を起点とする仮想クロックを作る（`nanos` = 0 から開始）。
     pub(crate) fn new_virtual(base: Instant) -> Self {
+        #[cfg(feature = "engine-v8")]
         let (tx, _rx) = watch::channel(0u64);
         Clock::Virtual {
             base,
             nanos: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "engine-v8")]
             tx: Arc::new(tx),
         }
     }
@@ -76,10 +80,19 @@ impl Clock {
     /// `nanos` を進めた直後に `tx` へ新値を `send` し、`op_wait`（V8 版）の
     /// 仮想分岐で `rx.changed()` を待っているタスクを起こす。
     pub(crate) fn advance(&self, step: Duration) {
-        if let Clock::Virtual { nanos, tx, .. } = self {
+        if let Clock::Virtual {
+            nanos,
+            #[cfg(feature = "engine-v8")]
+            tx,
+            ..
+        } = self
+        {
             let new_nanos =
                 nanos.fetch_add(step.as_nanos() as u64, Ordering::Relaxed) + step.as_nanos() as u64;
+            #[cfg(feature = "engine-v8")]
             let _ = tx.send(new_nanos);
+            #[cfg(not(feature = "engine-v8"))]
+            let _ = new_nanos;
         }
     }
 

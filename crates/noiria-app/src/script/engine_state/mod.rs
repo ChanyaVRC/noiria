@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use noiria_core::assets::{GameConfig, GameDir, save_png};
+use noiria_core::assets::{GameConfig, GameDir};
 use noiria_core::audio::{AudioCmd, AudioShared, FadeThen, channel_index};
 use noiria_core::compose::{ComposeBufs, compose_frame};
 use noiria_core::pixmap::{Pixmap, ScrollDir, checked_dims};
@@ -23,9 +23,11 @@ use noiria_core::scene::{
 };
 use noiria_core::text::{GlyphRect, MAX_OUTLINE_WIDTH, TextSegment, TextStyle};
 use noiria_core::transition::{TransMethod, Transition};
-use tokio::sync::Notify;
 
-use crate::bridge::{InputSync, LockExt, PendingWaits, SharedScene, TickSync, UserEvent, WakeSink};
+use crate::bridge::{
+    InputReceiver, InputSync, LockExt, PendingWaits, SharedScene, TickSync, TransNotify, UserEvent,
+    WakeSink,
+};
 use crate::clock::Clock;
 use crate::script::ui_cache::{
     Prefetcher, UiCaches, load_image_cached, load_image_checked, load_rule_cached,
@@ -116,7 +118,7 @@ pub(crate) struct EngineState {
     pub(crate) scene: SharedScene,
     pub(crate) wake: WakeSink,
     /// トランジション完了通知（V8 の `op_trans_wait` と tsint のイベントループが待機に使う）。
-    pub(crate) trans_notify: Arc<Notify>,
+    pub(crate) trans_notify: TransNotify,
     pub(crate) audio_tx: Sender<AudioCmd>,
     pub(crate) audio_shared: Arc<AudioShared>,
     pub(crate) game_dir: GameDir,
@@ -159,12 +161,7 @@ impl EngineState {
     /// フォント（`fonts/*.ttf|ttc`）を `game_dir` から読み込んで `Texts::engine` へ
     /// 注入する。フォントが 1 つも無い/読めないゲームでは何もせず、従来どおり
     /// システムフォントのみで動く（Windows の既存挙動は不変）。
-    pub(crate) fn from_ctx(
-        ctx: super::EngineCtx,
-    ) -> (
-        Self,
-        tokio::sync::mpsc::UnboundedReceiver<crate::bridge::InputEvent>,
-    ) {
+    pub(crate) fn from_ctx(ctx: super::EngineCtx) -> (Self, InputReceiver) {
         let mut texts = Texts::new();
         texts
             .engine
@@ -1165,9 +1162,10 @@ impl EngineState {
     /// 現在のシーンを合成してセーブディレクトリへ PNG 保存（サムネイル/オートテスト用）。
     pub(crate) fn screenshot(&self, slot: &str) -> Result<(), EngineError> {
         log_op!(self, "screenshot {slot}");
-        let path = savedata::thumb_path(&self.config.id, slot).map_err(|e| e.to_string())?;
         let out = self.compose_current()?;
-        save_png(&out, &path).map_err(|e| e.to_string())
+        let r = savedata::write_thumb(&self.config.id, slot, &out).map_err(|e| e.to_string());
+        self.ui_cache.lock_unpoisoned().forget_slot(slot);
+        r
     }
 
     /// 現在のシーンを合成し、縮小して保持する（メニューを開く直前の画面をサムネイルにするため）。

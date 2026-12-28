@@ -11,10 +11,10 @@ use noiria_core::assets::{GameDir, save_png};
 use noiria_core::audio::{AudioShared, channel_index};
 use noiria_core::pixmap::Pixmap;
 use noiria_core::scene::Scene;
-use tokio::sync::Notify;
 
 use crate::bridge::{
-    InputEvent, InputSync, PendingWaits, SharedScene, TickSync, UserEvent, WakeSink,
+    InputEvent, InputSender, InputSync, PendingWaits, SharedScene, TickSync, TransNotify,
+    UserEvent, WakeSink, input_channel,
 };
 use crate::clock::Clock;
 use crate::script::EngineCtx;
@@ -30,11 +30,11 @@ const ENGINES: [Engine; 2] = [Engine::V8, Engine::Tsint];
 
 struct Run {
     scene: SharedScene,
-    trans_notify: Arc<Notify>,
+    trans_notify: TransNotify,
     audio_shared: Arc<AudioShared>,
     op_log: SharedOpLog,
     user_rx: Receiver<UserEvent>,
-    input_tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
+    input_tx: InputSender,
     dir: PathBuf,
 }
 
@@ -67,14 +67,14 @@ fn start(engine: Engine, main_ts: &str, audio: impl FnOnce(&AudioShared)) -> Run
     save_png(&solid, &dir.join("assets/solid.png")).unwrap();
     let (game_dir, config) = GameDir::open(&dir).unwrap();
     let scene: SharedScene = Arc::new(Mutex::new(Scene::new(64, 64)));
-    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_channel();
     let (user_tx, user_rx) = unbounded();
     let (audio_tx, audio_rx) = unbounded();
     drop(audio_rx);
     let audio_shared = Arc::new(AudioShared::default());
     audio(&audio_shared);
     let op_log: SharedOpLog = Arc::new(Mutex::new(Vec::new()));
-    let trans_notify = Arc::new(Notify::new());
+    let trans_notify = TransNotify::new();
     let ctx = EngineCtx {
         scene: scene.clone(),
         proxy: WakeSink::Channel(user_tx),
